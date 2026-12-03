@@ -25,6 +25,7 @@
 #include "rendering/video_frame_diagnostics.h"
 #include "runtime/gui_runtime.h"
 #include "screen_capturer.h"
+#include "viewer/device_id_file.h"
 #if defined(__linux__) && !defined(__OHOS__)
 #include "platform/linux/headless/headless_console.h"
 #endif
@@ -242,6 +243,15 @@ void PeerEventHandler::OnSignalStatus(MiniRtcSignalStatus status, const char* us
       runtime->signal_connected_ = true;
       runtime->need_to_send_recent_connections_ = true;
       LOG_INFO("Connected to signal server");
+      // 托管主机把信令注册得到的 CrossDesk 设备 ID 输出给 lattice-agent。
+      // 非托管客户端/没有设备 ID 时 PublishDeviceId 是空操作。
+      if (runtime->client_id_[0] != '\0') {
+        std::string error;
+        if (!viewer::PublishDeviceId(runtime->client_id_, &error) &&
+            !error.empty()) {
+          LOG_WARN("Cannot publish CrossDesk device id: {}", error);
+        }
+      }
       SendClientInfo(runtime->peer_, client_id);
       std::lock_guard<std::mutex> lock(runtime->password_change_mutex_);
       if (runtime->credential_recovery_in_progress_) {

@@ -13,7 +13,8 @@
 | `pop_key.h/.cpp` | 会话 Ed25519 密钥（OpenSSL EVP，仅内存）、canonical 原文、票据声明解析与签名 |
 | `ui_thread.h` | `slint::blocking_invoke_from_event_loop` 封装 |
 | `control_config.h/.cpp` | `--viewer` / `--no-ui` 等全局运行标志 |
-| `config_source.h/.cpp` | 从控制面拉配置（`CROSSDESK_CONFIG_URL` + `X-Host-Token`） |
+| `config_source.h/.cpp` | 托管主机的启动配置：白名单环境变量覆盖可选 INI（`--config-file` / `CROSSDESK_CONFIG_FILE`），只读、只在内存生效 |
+| `device_id_file.h/.cpp` | 托管主机把信令分配的 CrossDesk 设备 ID 原子写 `/run/crossdesk/device-id`（`CROSSDESK_DEVICE_ID_FILE` 可覆盖），供 `lattice-agent` 上报 |
 | `policy_audit.h/.cpp` | 方向性策略拦截事件写本地 JSONL，供壳 flush |
 
 ## 接线状态
@@ -103,9 +104,37 @@ lattice-pop-v1
 - 失败时控制面返回 `ok:false` 与原因（票据解析/machine 不匹配等），
   join 失败通过 state 事件上报；重试由壳换新票后再次 `connect`。
 
+## 托管主机配置与设备 ID（M1）
+
+被控端（`--no-ui`）不再从控制面轮询 `/v1/host-config`（该端点已删除）。启动配置由
+`viewer/config_source.*` 在内存中组装：
+
+```
+--config-file <path> > CROSSDESK_CONFIG_FILE > $HOME/.cache/CrossDesk/config.ini   （INI 基线，可选）
+CROSSDESK_<KEY> > <KEY>（lattice-agent 的 agent.env）                              （白名单覆盖）
+```
+
+白名单键（与 `PUT /v1/machines/{id}/settings` 的 5 个键一致，另加自建部署所需的
+信令地址）：`auto_virtual_display`、`lock_on_disconnect`、`enable_turn`、
+`video_encode_format`、`turn_mode`、`enable_self_hosted`、`signal_server_host`、
+`signal_server_port`。托管模式下 `ConfigCenter` 以只读方式构造：`Save()`/`CommitIni()`
+不落盘，值只在内存生效；INI 文件变化时热加载（`Tick()`），env 变化需重启进程。
+完整契约见 `deploy/host-units/README.md`。
+
+信令登录成功后（`PeerEventHandler::OnSignalStatus` → `MiniRtcSignalStatus::
+MiniRtcSignalConnected`）调用 `viewer::PublishDeviceId(client_id_)`：去掉 `C-` 前缀后
+原子写 `/run/crossdesk/device-id`（目录 0755、文件 0644、内容 ID+换行），
+`CROSSDESK_DEVICE_ID_FILE` 可覆盖路径；仅托管主机启用。`lattice-agent` 用
+`--desk-device-file` 同路径读取并 `POST /v1/host/report`。
+
 ## 未做
 
 - 独立 `crossdesk-viewer` 构建目标（V1–V4 瘦身，目前仍是同一二进制的运行模式）；
 - socket 对端校验（`SO_PEERCRED`），同用户进程可复用票据；
 - `max_kbps → quality` 的精确映射与多会话切换；
-- 票据到期前的自动续票（壳按 300s TTL 重新取票）。
+- 票据到期前的自动续票（壳按 300s TTL 重新取票）；
+- 设备 ID 的「agent 侧变化重报」：host 只在每次信令连接成功时写文件，而
+  `lattice-agent` 目前只在启动时读一次；启动顺序/重报策略见
+  `deploy/host-units/README.md`；
+- 白名单环境变量只在进程启动时读取（systemd 重启生效）；INI 文件变化会热加载，
+  但不会回写。

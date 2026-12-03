@@ -42,12 +42,16 @@ class ConfigCenter {
   };
 
  public:
-  explicit ConfigCenter(const std::string& config_path = "config.ini");
+  // `in_memory_only` builds a read-only view for deployment-managed hosts: the
+  // constructor does not read config.ini and Save()/CommitIni() never write.
+  // Values change only through LoadFromIniText() and the setters (memory only).
+  explicit ConfigCenter(const std::string& config_path = "config.ini",
+                        bool in_memory_only = false);
   ~ConfigCenter();
 
-  // 从服务端下发的 INI 文本加载（不读写磁盘；remote 模式下 Save 为空操作）。
+  // 加载进程内组装的 INI 文本（不读写磁盘；内存模式下 Save 为空操作）。
   int LoadFromIniText(const std::string& text);
-  bool remote() const { return remote_; }
+  bool in_memory_only() const { return in_memory_only_; }
 
   // 方向性传输策略（由控制面签发、客户端执行；host 侧仅纵深防御）
   // 方向以"客户端视角"定义：client_to_host / host_to_client。
@@ -176,7 +180,7 @@ class ConfigCenter {
   struct IniStorage;
   std::unique_ptr<IniStorage> ini_;
   int ApplyLoadedConfig();
-  bool remote_ = false;
+  bool in_memory_only_ = false;
   bool is_host_ = false;
   std::atomic<bool> clipboard_client_to_host_{true};
   std::atomic<bool> clipboard_host_to_client_{true};

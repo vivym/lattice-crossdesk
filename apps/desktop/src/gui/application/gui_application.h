@@ -61,8 +61,8 @@ private:
   bool viewer_reported_connected_ = false;
   bool viewer_only_ = false;
   bool no_ui_ = false;
-  int64_t remote_config_revision_ = -1;
-  std::string remote_config_text_;
+  // Deployment-managed host: config comes from env/INI in memory (no disk IO).
+  bool managed_config_ = false;
   std::string config_file_path_;
   std::filesystem::file_time_type config_mtime_{};
   std::chrono::steady_clock::time_point config_check_at_{};
