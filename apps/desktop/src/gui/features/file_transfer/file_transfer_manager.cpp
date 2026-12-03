@@ -1,3 +1,4 @@
+#include "viewer/policy_audit.h"
 #include "features/file_transfer/file_transfer_manager.h"
 
 #include <algorithm>
@@ -61,6 +62,11 @@ FileTransferManager::FileTransferState& FileTransferManager::state_for(const std
 bool FileTransferManager::ProcessSelectedFile(const std::string& path,
     const std::shared_ptr<RemoteSession>& props, const std::string& file_label,
     const std::string& remote_id, uint32_t file_id) {
+  if (owner_.config_center_ && !owner_.config_center_->FileSendAllowed()) {
+    LOG_WARN("Blocked outgoing file transfer by policy");
+    viewer::PolicyAuditRecord("file_transfer", owner_.config_center_->SendDirection());
+    return false;
+  }
   if (path.empty() || stopping_ || (props && props->closing_)) return false;
   const auto file_path = PathFromUtf8(path);
   std::error_code ec;
@@ -397,6 +403,11 @@ std::shared_ptr<FileReceiver> FileTransferManager::ReceiverFor(
 
 void FileTransferManager::Receive(const char* data, size_t size,
     PeerEventHandler* handler, const std::string& remote) {
+  if (owner_.config_center_ && !owner_.config_center_->FileReceiveAllowed()) {
+    LOG_WARN("Blocked incoming file transfer by policy");
+    viewer::PolicyAuditRecord("file_transfer", owner_.config_center_->ReceiveDirection());
+    return;
+  }
   if (auto receiver = ReceiverFor(handler, remote)) receiver->OnData(data, size);
 }
 

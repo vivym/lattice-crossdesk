@@ -1,3 +1,4 @@
+#include "viewer/policy_audit.h"
 #include "features/clipboard/clipboard_controller.h"
 
 #include <SDL3/SDL_clipboard.h>
@@ -199,6 +200,11 @@ void ClipboardController::QueueRemoteText(const char* data, size_t size,
     LOG_WARN("Ignore remote clipboard text containing an embedded NUL byte");
     return;
   }
+  if (owner_.config_center_ && !owner_.config_center_->ClipboardReceiveAllowed()) {
+    LOG_WARN("Blocked incoming clipboard text by policy");
+    viewer::PolicyAuditRecord("clipboard_text", owner_.config_center_->ReceiveDirection());
+    return;
+  }
 
   const auto session =
       remote_id.empty() ? nullptr : owner_.FindRemoteSession(remote_id);
@@ -245,6 +251,9 @@ bool ClipboardController::QueueRead(std::function<void(std::optional<std::string
 }
 
 void ClipboardController::ApplyPendingRemoteText() {
+  if (owner_.config_center_ && !owner_.config_center_->ClipboardReceiveAllowed()) {
+    return;
+  }
   if (!events_enabled_.load(std::memory_order_acquire)) {
     return;
   }
@@ -436,6 +445,9 @@ void ClipboardController::SendDeferredLocalText() {
   if (!session) {
     return;
   }
+  if (owner_.config_center_ && !owner_.config_center_->ClipboardSendAllowed()) {
+    return;
+  }
 
   std::shared_lock lock(owner_.remote_sessions_mutex_);
   const auto current = owner_.remote_sessions_.find(session->remote_id_);
@@ -461,6 +473,11 @@ void ClipboardController::SendDeferredLocalText() {
 }
 
 int ClipboardController::SendToPeers(const std::string &text) {
+  if (owner_.config_center_ && !owner_.config_center_->ClipboardSendAllowed()) {
+    LOG_WARN("Blocked outgoing clipboard text by policy");
+    viewer::PolicyAuditRecord("clipboard_text", owner_.config_center_->SendDirection());
+    return 0;
+  }
   std::shared_lock lock(owner_.remote_sessions_mutex_);
   for (const auto &[remote_id, props] : owner_.remote_sessions_) {
     if (!props || !ConnectedViewer(*props)) {

@@ -1,3 +1,4 @@
+#include "viewer/policy_audit.h"
 #include "clipboard_controller.h"
 
 #include <SDL3/SDL_clipboard.h>
@@ -121,6 +122,11 @@ void ClipboardController::SetFileSupport(const std::string& remote, PeerEventHan
 
 void ClipboardController::ReceiveFiles(const char* data, size_t size, const std::string& remote,
                                        PeerEventHandler* source) {
+  if (owner_.config_center_ && !owner_.config_center_->FileReceiveAllowed()) {
+    LOG_WARN("Blocked incoming clipboard files by policy");
+    viewer::PolicyAuditRecord("clipboard_files", owner_.config_center_->ReceiveDirection());
+    return;
+  }
   std::shared_ptr<FileSession> session;
   {
     std::lock_guard lock(file_sessions_mutex_);
@@ -132,6 +138,11 @@ void ClipboardController::ReceiveFiles(const char* data, size_t size, const std:
 }
 
 void ClipboardController::SendLocalFiles(bool changed) {
+  if (owner_.config_center_ && !owner_.config_center_->FileSendAllowed()) {
+    LOG_WARN("Blocked outgoing clipboard files by policy");
+    viewer::PolicyAuditRecord("clipboard_files", owner_.config_center_->SendDirection());
+    return;
+  }
   std::vector<std::pair<std::string, std::shared_ptr<FileSession>>> sessions;
   {
     std::lock_guard lock(file_sessions_mutex_);
