@@ -11,8 +11,11 @@
 namespace crossdesk::viewer {
 
 struct ConnectRequest {
-  std::string service;   // 如 desk-m-0001
-  std::string ticket;    // 控制服务签发的 JWT，绝不进 argv
+  std::string service;   // 目标设备 ID（= join 的 transmission_id）
+  // 控制服务签发的 JWT 票据（contracts/ticket.md §2）。只经 socket 传给
+  // viewer：不进 argv、不再塞进 join 的 password。viewer 用会话密钥对
+  // canonical 原文签名，join 时以 ticket/cnf_sig/cnf_ts 独立字段呈递。
+  std::string ticket;
   int display = 0;
   int fps = 0;           // 0 = 不指定
   std::string codec;     // h264 / h265 / av1，空 = 默认

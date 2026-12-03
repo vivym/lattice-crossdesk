@@ -46,6 +46,16 @@ struct Session;
 
 namespace crossdesk::gui_detail {
 
+// PoP 票据 join 材料（contracts/ticket.md §3/§4）。password 不再承载票据：
+// viewer 用会话 Ed25519 密钥对 canonical 原文签名，连同票据一起作为 join 的
+// 独立字段呈递；ticket 保留在这里，重试时用新的 cnf_ts 重新签名。
+struct PopJoinAuth {
+  std::string ticket;   // 控制服务签发的 JWT
+  std::string cnf_sig;  // 64 字节 Ed25519 签名的 base64url（无填充）
+  int64_t cnf_ts = 0;   // 客户端 Unix 秒
+  bool empty() const { return ticket.empty() || cnf_sig.empty(); }
+};
+
 struct FileTransferState {
   std::atomic<bool> file_sending_ = false;
   std::atomic<uint64_t> file_sent_bytes_ = 0;
@@ -159,8 +169,10 @@ struct RemoteSession {
   bool streaming_ = false;
   bool p2p_mode_ = true;
   bool remember_password_ = false;
-  // 需要容纳 JWT 票据（控制服务签发），6 位口令只是历史形态。
-  char remote_password_[2048] = "";
+  // 远端连接口令只属于设备登录/旧服务端路径；PoP 票据不再写进这里。
+  char remote_password_[7] = "";
+  // 本次 viewer 连接使用的票据与签名材料（空表示普通口令 join）。
+  PopJoinAuth pop_auth_;
   ConnectionAuthState connection_auth_;
   // Reused across frames by the decode callback thread when a CPU NV12
   // native frame has to be materialized for a renderer that rejects it.

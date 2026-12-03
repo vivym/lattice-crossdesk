@@ -8,6 +8,8 @@
 #include <cerrno>
 #include <cstring>
 
+#include "pop_key.h"
+
 namespace crossdesk::viewer {
 
 namespace {
@@ -137,7 +139,15 @@ void ControlServer::HandleLine(const std::string& line) {
   nlohmann::json resp = {{"id", id}, {"ok", true}};
   std::string error;
 
-  if (!controller_) {
+  if (cmd == "hello") {
+    // PoP 握手：壳在取票前先拿 viewer 的会话公钥（cnf.x）。不依赖 controller。
+    const auto& pubkey = PopSessionKey::Instance().PublicKeyBase64Url();
+    if (pubkey.empty()) {
+      resp = {{"id", id}, {"ok", false}, {"error", "pop session key unavailable"}};
+    } else {
+      resp = {{"id", id}, {"ok", true}, {"proto", 1}, {"pubkey", pubkey}};
+    }
+  } else if (!controller_) {
     resp = {{"id", id}, {"ok", false}, {"error", "no controller"}};
   } else if (cmd == "connect") {
     ConnectRequest cr;

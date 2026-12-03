@@ -49,6 +49,7 @@ class GuiRuntime : protected gui_detail::GuiState {
  protected:
   using FileTransferState = gui_detail::FileTransferState;
   using RemoteSession = gui_detail::RemoteSession;
+  using PopJoinAuth = gui_detail::PopJoinAuth;
 
   enum class RemoteUnlockState {
     none,
@@ -103,9 +104,16 @@ class GuiRuntime : protected gui_detail::GuiState {
     return false;
 #endif
   }
+  // Viewer 控制面：用控制服务票据发起 PoP join。ticket/cnf_sig/cnf_ts 走
+  // join 的独立字段，password 不参与远端 join（由 hook 层签好名后传入）。
+  int ConnectWithPopTicket(const std::string& remote_id,
+                           const std::string& ticket,
+                           const std::string& cnf_sig, int64_t cnf_ts,
+                           std::string* error);
   int ConnectTo(const std::string& remote_id, const char* password,
                 bool remember_password, bool bypass_presence_check = false,
-                bool background = false);
+                bool background = false,
+                const PopJoinAuth* pop_auth = nullptr);
   // UI thread: mute this receiver without stopping audio for other controllers.
   void MuteRemoteAudio(const std::shared_ptr<RemoteSession>& props);
   void UnmuteRemoteAudio(const std::shared_ptr<RemoteSession>& props);

@@ -56,6 +56,7 @@
 #include "viewer/control_config.h"
 #include "viewer/control_server.h"
 #include "viewer/hook_session_controller.h"
+#include "viewer/pop_key.h"
 #include "viewer/ui_thread.h"
 #include "filesystem_utf8.h"
 #include "localization.h"
@@ -2843,12 +2844,38 @@ bool GuiApplication::ApplyVideoSettingsForView(StreamView& view, int quality,
 void GuiApplication::StartViewerControl() {
   const std::string socket_path = viewer::ControlSocketPath();
   if (socket_path.empty()) return;
+  // PoP: viewer 启动即生成会话 Ed25519 密钥（仅内存、不落盘）。壳在取票前
+  // 通过控制 socket 的 hello 命令拿到公钥作为票据的 cnf。
+  std::string pop_error;
+  if (!viewer::InitializePopSessionKey(&pop_error)) {
+    LOG_ERROR("viewer: cannot create PoP session key: {}", pop_error);
+  } else {
+    LOG_INFO("viewer: PoP session key ready");
+  }
   viewer::ViewerHooks hooks;
   hooks.connect = [this](const viewer::ConnectRequest& req, std::string* error) {
-    return viewer::OnUiThread([this, &req, error]() -> bool {
-      const int rc = ConnectTo(req.service, req.ticket.c_str(), false);
+    // 控制线程：从票据 payload 取 jti/machine（不验签）并立刻签名。cnf_ts
+    // 取发起连接的当前 Unix 秒，符合 ticket.md §4 的 ±60s 窗口。
+    viewer::PopTicketClaims claims;
+    std::string cnf_sig;
+    const int64_t cnf_ts = viewer::PopNowUnixSeconds();
+    std::string ticket_error;
+    if (!viewer::BuildPopJoinAuth(req.ticket, cnf_ts, &claims, &cnf_sig,
+                                  &ticket_error)) {
+      if (error) *error = "ticket: " + ticket_error;
+      return false;
+    }
+    if (claims.machine != req.service) {
+      if (error) *error = "ticket machine does not match requested device";
+      return false;
+    }
+    return viewer::OnUiThread([this, &req, error, cnf_ts,
+                               cnf_sig = std::move(cnf_sig)]() -> bool {
+      const int rc =
+          ConnectWithPopTicket(req.service, req.ticket, cnf_sig, cnf_ts, error);
       if (rc != 0) {
-        if (error) *error = "connect failed: " + std::to_string(rc);
+        if (error && error->empty())
+          *error = "connect failed: " + std::to_string(rc);
         return false;
       }
       active_remote_id_ = req.service;
