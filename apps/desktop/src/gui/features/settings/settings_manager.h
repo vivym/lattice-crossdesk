@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "thumbnail.h"
 #include "common/credential_cache.h"
@@ -45,6 +46,19 @@ public:
   // callbacks are matched against the identity used by the replacement peer.
   bool ActivateCachedPublicIdentity();
   void PersistSelfHostedIdentity(const char *client_id);
+
+  // Backs up and clears the cached device identity that the signaling server
+  // rejected (its device database was rebuilt/restored, or the device was
+  // deleted). The credential-cache generations are moved to
+  // "<cache>/secure_cache*.enc.invalid-<UTC>" (0600); a sanitized cache keeps
+  // the local preview cipher keys and the identity of the other server so
+  // saved previews and cloud/self-hosted logins stay usable. The rejected
+  // identity is also cleared in memory so the next login registers a new
+  // device id. `rejected_self_hosted` selects the stale identity class.
+  // Returns false when a cache file could not be moved/removed or the cleared
+  // state could not be persisted; `warnings` collects details (no secrets).
+  bool ResetCachedDeviceCredentials(bool rejected_self_hosted,
+                                    std::vector<std::string> *warnings = nullptr);
 
   // Password rotation is deliberately persisted in two phases. The active
   // credential remains usable while the pending credential records the value

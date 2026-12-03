@@ -25,6 +25,7 @@
 #include "common/task_queue_lock_free.h"
 #include "config_center.h"
 #include "path_manager.h"
+#include "runtime/device_cache_reset.h"
 #include "runtime/device_presence_cache.h"
 #include "runtime/preview_subscriptions.h"
 #include "runtime/remote_session.h"
@@ -192,6 +193,23 @@ struct PasswordChangeState {
   CredentialRecoveryAction credential_recovery_action_ = CredentialRecoveryAction::Idle;
 };
 
+// Automatic recovery from a cached device identity that the signaling server
+// rejected (its device database was rebuilt). MiniRTC callbacks only record
+// events; the UI thread performs the cache backup and the peer reconnect, so
+// no file I/O or connection control runs on a transport callback thread.
+struct DeviceIdentityRecoveryState {
+  std::atomic<bool> device_identity_rejected_pending_{false};
+  std::atomic<bool> device_retry_failed_pending_{false};
+  std::atomic<bool> device_registration_succeeded_pending_{false};
+  std::atomic<bool> device_reset_in_flight_{false};
+  // Set when the server rejected the cached identity and the automatic reset
+  // cannot recover it; cleared by any successful signaling login. Read by the
+  // UI and written by the signaling callback, so it stays atomic.
+  std::atomic<bool> device_manual_reset_required_{false};
+  // UI thread only.
+  device_cache_reset::RetryBudget device_reset_budget_;
+};
+
 struct ConnectionState {
   using RemoteSessionMap =
       std::unordered_map<std::string, RemoteSessionPtr>;
@@ -235,6 +253,7 @@ struct RuntimeState : InfrastructureState,
                       PlatformIntegrationState,
                       UserSettingsState,
                       PasswordChangeState,
+                      DeviceIdentityRecoveryState,
                       ConnectionState {};
 
 } // namespace crossdesk::gui_detail

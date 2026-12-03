@@ -121,6 +121,11 @@ class GuiRuntime : protected gui_detail::GuiState {
                                   const char* password, bool remember_password);
   bool CanRegisterDevice();
   int ForceSignalReconnect(bool register_device = false);
+  // UI thread: recover the single automatic retry after the signaling server
+  // rejected the cached device identity (back up + clear the credential cache,
+  // then re-register with a new device id). Also finalizes the episode after
+  // the retry: success re-arms the budget, failure asks for a manual reset.
+  void HandleDeviceIdentityRecovery();
 
   void HandleRecentConnections();
   void ReloadRecentConnections();

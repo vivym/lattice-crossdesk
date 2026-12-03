@@ -3335,6 +3335,7 @@ void GuiApplication::Tick() {
     ui_->recent_preview_images.clear();
   }
   HandleConnectionStatusChange();
+  HandleDeviceIdentityRecovery();
   HandlePendingPresenceProbe();
   HandlePresenceProbeTimeout();
   HandlePrivacy();

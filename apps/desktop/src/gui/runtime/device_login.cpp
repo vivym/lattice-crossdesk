@@ -45,7 +45,15 @@ int DeviceLogin::Exchange(MiniRtcSignalExchangeStage stage, const nlohmann::json
     auto reply = request_;
     used_password_ = message.at("password_required").get<bool>();
     if (used_password_) {
-      if (id.empty() || id.rfind("C-", 0) == 0 || password_.empty()) return -1;
+      if (id.empty() || id.rfind("C-", 0) == 0 || password_.empty()) {
+        // The server requires a password for this device id but the cached
+        // identity has none (the server device database was rebuilt and lost
+        // the key binding). The identity cannot authenticate; flag it as
+        // rejected so the runtime backs up the cache and registers once with a
+        // new device id instead of retrying the dead credential forever.
+        recovery_ = Recovery::Rejected;
+        return -1;
+      }
       reply["user_id"] = id + "@" + password_;
     }
     const auto transcript = nlohmann::json::array(

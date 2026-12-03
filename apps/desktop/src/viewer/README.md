@@ -169,7 +169,8 @@ CROSSDESK_<KEY> > <KEY>（lattice-agent 的 agent.env）                        
 白名单键（与 `PUT /v1/machines/{id}/settings` 的 5 个键一致，另加自建部署所需的
 信令地址）：`auto_virtual_display`、`lock_on_disconnect`、`enable_turn`、
 `video_encode_format`、`turn_mode`、`enable_self_hosted`、`signal_server_host`、
-`signal_server_port`。托管模式下 `ConfigCenter` 以只读方式构造：`Save()`/`CommitIni()`
+`signal_server_port`、`reset_device_cache_on_auth_failure`（M2 遗留 4，默认
+`true`）。托管模式下 `ConfigCenter` 以只读方式构造：`Save()`/`CommitIni()`
 不落盘，值只在内存生效；INI 文件变化时热加载（`Tick()`），env 变化需重启进程。
 完整契约见 `deploy/host-units/README.md`。
 
@@ -178,6 +179,40 @@ MiniRtcSignalConnected`）调用 `viewer::PublishDeviceId(client_id_)`：去掉 
 原子写 `/run/crossdesk/device-id`（目录 0755、文件 0644、内容 ID+换行），
 `CROSSDESK_DEVICE_ID_FILE` 可覆盖路径；仅托管主机启用。`lattice-agent` 用
 `--desk-device-file` 同路径读取并 `POST /v1/host/report`。
+
+## 服务端设备库重建后的缓存失效（M2 遗留 4）
+
+现场 e2e（`docs/field-e2e.md` §8.2）：自建信令服务的设备库重建/换库后，客户端
+`secure_cache_v3.enc` 里的旧设备 ID 会被服务端 `LoginWithKey` 拒绝
+（`error_code=AUTHENTICATION_FAILED`），表现为登录失败、host 无法重新注册。
+
+自动恢复（默认开启；env `CROSSDESK_RESET_DEVICE_CACHE_ON_AUTH_FAILURE=false` 或
+INI `reset_device_cache_on_auth_failure=false` 关闭，托管主机走 env > INI 白名单）：
+
+1. 触发点是**终端认证失败**：`DeviceLogin::Exchange` 在 `type=login`、
+   `status=fail`、`error_code=AUTHENTICATION_FAILED` 且本次发送的是缓存身份时置
+   `Recovery::Rejected`；服务端要求密码但缓存身份没有密码（换库后丢失 key 绑定）
+   同样不可继续认证，也置 `Rejected`。随后的 `MiniRtcSignalFailed` 回调把事件交给
+   UI 线程（传输/TLS/限流等非终态失败不会触发）。
+2. UI tick（`GuiRuntime::HandleDeviceIdentityRecovery`）在「开关开启 + 自建信令服务
+   + 预算未用」时：把 `secure_cache_v3.enc`/`secure_cache_v2.enc`/
+   `secure_cache.enc` 逐个改名为 `<name>.invalid-<UTC>`（`0600`，重名 `-1`/`-2`），
+   再写一份无设备身份的缓存（保留缩略图 key/iv 与另一侧服务器身份）。
+3. 以空设备 ID `ForceSignalReconnect(true)` 重新注册一次：服务端分配新 device id；
+   成功后 `PersistSelfHostedIdentity` 写回新身份，`OnSignalStatus::Connected` 的
+   `PublishDeviceId` 把新 ID 写到 `/run/crossdesk/device-id`。
+4. **单个失败 episode 只重试一次**：若重连仍未认证成功，停止自动恢复并打印
+   `ERROR`（提示手动重置），界面继续提供“注册新设备 ID”入口（`CanRegisterDevice`
+   兼容手动流程）；成功后才重新武装预算，供以后再次换库使用。
+
+纯逻辑（开关/自建判定、重试预算、备份命名与文件搬移）在
+`gui/runtime/device_cache_reset.*`，单测 `apps/desktop/tests/device_cache_reset_test.cpp`；
+假信令协议（AUTHENTICATION_FAILED → 单次空 ID 重注册 → 成功/手动入口）单测见
+`apps/desktop/tests/device_login_recovery_test.cpp`。
+日志只打印设备 ID 部分，不打印口令；关键字：
+`rejected the cached device identity`、`Backed up rejected device credential cache`、
+`Re-registering the device`、`Registered a new device identity`、
+`giving up on the automatic retry`。
 
 ## 未做
 

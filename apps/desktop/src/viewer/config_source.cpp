@@ -106,6 +106,11 @@ constexpr EnvSetting kEnvSettings[] = {
      EnvType::kText},
     {"CROSSDESK_SIGNAL_SERVER_PORT", "signal_server_port", "signal_server_port",
      EnvType::kPort},
+    // M2 leftover 4: recover a stale cached device identity after the
+    // signaling server's device database was rebuilt. Default true.
+    {"CROSSDESK_RESET_DEVICE_CACHE_ON_AUTH_FAILURE",
+     "reset_device_cache_on_auth_failure", "reset_device_cache_on_auth_failure",
+     EnvType::kBool},
 };
 
 bool AnyOverridePresent() {

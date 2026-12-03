@@ -47,6 +47,8 @@ void ClearOverrides() {
         "CROSSDESK_SELF_HOSTED", "enable_self_hosted",
         "CROSSDESK_SIGNAL_SERVER_HOST", "signal_server_host",
         "CROSSDESK_SIGNAL_SERVER_PORT", "signal_server_port",
+        "CROSSDESK_RESET_DEVICE_CACHE_ON_AUTH_FAILURE",
+        "reset_device_cache_on_auth_failure",
         "CROSSDESK_CONFIG_FILE", "CROSSDESK_DEVICE_ID_FILE"}) {
     SetEnv(name, nullptr);
   }
@@ -140,6 +142,9 @@ void TestConfigSource(const std::filesystem::path& root) {
   SetEnv("CROSSDESK_TURN_MODE", "9");
   SetEnv("CROSSDESK_SIGNAL_SERVER_PORT", "9443");
   SetEnv("CROSSDESK_SIGNAL_SERVER_HOST", "signal.example.com");
+  // M2 leftover 4 switch: managed hosts can disable the automatic stale
+  // device-cache reset through the same env > INI whitelist.
+  SetEnv("CROSSDESK_RESET_DEVICE_CACHE_ON_AUTH_FAILURE", "off");
   config = crossdesk::viewer::LoadStartupConfig(ini_path);
   Check(HasWarning(config, "CROSSDESK_TURN_MODE"),
         "invalid turn mode reported");
@@ -149,8 +154,12 @@ void TestConfigSource(const std::filesystem::path& root) {
         "signal server port override");
   Check(LastValue(config.ini_text, "signal_server_host") == "signal.example.com",
         "signal server host override");
+  Check(LastValue(config.ini_text, "reset_device_cache_on_auth_failure") ==
+            "false",
+        "device cache reset switch override (off canonicalized to false)");
   SetEnv("CROSSDESK_SIGNAL_SERVER_HOST", nullptr);
   SetEnv("CROSSDESK_SIGNAL_SERVER_PORT", nullptr);
+  SetEnv("CROSSDESK_RESET_DEVICE_CACHE_ON_AUTH_FAILURE", nullptr);
 
   // A missing INI file is fine: overrides alone still produce a config.
   ClearOverrides();

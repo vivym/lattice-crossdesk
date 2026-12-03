@@ -243,13 +243,29 @@ void PeerEventHandler::OnSignalStatus(MiniRtcSignalStatus status, const char* us
       runtime->signal_connected_ = true;
       runtime->need_to_send_recent_connections_ = true;
       LOG_INFO("Connected to signal server");
+      // A successful login while the automatic stale-cache recovery is pending
+      // means the re-registration assigned a new device id. The UI thread logs
+      // it, re-arms the single-retry budget and clears the manual-reset hint.
+      const bool reregistered =
+          runtime->device_reset_in_flight_.exchange(false);
+      if (reregistered) {
+        runtime->device_registration_succeeded_pending_.store(true);
+      }
+      // Any successful login ends the rejected-identity episode: a manual
+      // registration the user started, or a server whose device database was
+      // restored, must not keep the "register a new device id" hint visible.
+      runtime->device_manual_reset_required_ = false;
       // 托管主机把信令注册得到的 CrossDesk 设备 ID 输出给 lattice-agent。
       // 非托管客户端/没有设备 ID 时 PublishDeviceId 是空操作。
       if (runtime->client_id_[0] != '\0') {
         std::string error;
-        if (!viewer::PublishDeviceId(runtime->client_id_, &error) &&
-            !error.empty()) {
+        const bool published =
+            viewer::PublishDeviceId(runtime->client_id_, &error);
+        if (!published && !error.empty()) {
           LOG_WARN("Cannot publish CrossDesk device id: {}", error);
+        } else if (published && reregistered) {
+          LOG_INFO("Published the re-registered device id {} to {}",
+                   runtime->client_id_, viewer::DeviceIdFilePath());
         }
       }
       SendClientInfo(runtime->peer_, client_id);
@@ -265,6 +281,15 @@ void PeerEventHandler::OnSignalStatus(MiniRtcSignalStatus status, const char* us
       }
     } else if (MiniRtcSignalStatus::MiniRtcSignalFailed == status) {
       runtime->signal_connected_ = false;
+      if (handler->device_login_.IdentityRejected()) {
+        // The server rejected the cached device identity (its device database
+        // was rebuilt). The UI thread performs the one automatic cache reset.
+        runtime->device_identity_rejected_pending_.store(true);
+      } else if (runtime->device_reset_in_flight_.load()) {
+        // The single automatic retry did not authenticate; the UI thread
+        // stops retrying and asks for a manual reset.
+        runtime->device_retry_failed_pending_.store(true);
+      }
       std::lock_guard<std::mutex> lock(runtime->password_change_mutex_);
       if (runtime->credential_recovery_in_progress_ &&
           runtime->credential_recovery_attempt_pending_) {
