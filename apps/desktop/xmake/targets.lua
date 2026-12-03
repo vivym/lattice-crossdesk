@@ -228,6 +228,20 @@ function setup_targets()
             add_files("apps/desktop/tests/connect_ready_test.cpp",
                 "apps/desktop/src/viewer/connect_ready.cpp")
 
+        -- M2 viewer stats: the real fps/bitrate/RTT accounting behind the
+        -- control-socket `stats` command and the `viewer-stats:` log. Pure
+        -- functions only (no Slint/MiniRTC): fps window boundaries, bit/s ->
+        -- kbit/s rounding/saturation, observation -> snapshot null/0 rules and
+        -- the wire JSON shape (legacy fields + additive v2 fields).
+        target("viewer_stats_test")
+            set_kind("binary")
+            set_default(false)
+            add_packages("nlohmann_json")
+            add_includedirs("apps/desktop/src", "apps/desktop/src/gui")
+            add_files("apps/desktop/tests/viewer_stats_test.cpp",
+                "apps/desktop/src/viewer/viewer_stats.cpp",
+                "apps/desktop/src/gui/runtime/viewer_stats_provider.cpp")
+
         -- M2 leftover 4: recovery from a stale cached device identity after the
         -- signaling server's device database was rebuilt. Pure logic (no
         -- Slint/MiniRTC): switch + retry-once policy, backup naming and the
@@ -270,7 +284,8 @@ function setup_targets()
             add_files("apps/desktop/tests/viewer_control_code_test.cpp",
                 "apps/desktop/src/viewer/connect_ready.cpp",
                 "apps/desktop/src/viewer/control_server.cpp",
-                "apps/desktop/src/viewer/pop_key.cpp")
+                "apps/desktop/src/viewer/pop_key.cpp",
+                "apps/desktop/src/viewer/viewer_stats.cpp")
     end
 
     target("connection_status_protocol_test")

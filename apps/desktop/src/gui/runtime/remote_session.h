@@ -34,6 +34,7 @@
 #include "runtime/received_video_stats.h"
 #include "runtime/connection_auth_state.h"
 #include "runtime/confirmed_video_frame_rate.h"
+#include "viewer/stats_math.h"
 
 namespace crossdesk {
 class PeerEventHandler;
@@ -245,6 +246,10 @@ struct RemoteSession {
   // Shared by minirtc callbacks, Slint rendering and SDL audio callbacks.
   std::atomic<MiniRtcConnectionStatus> connection_status_ = MiniRtcConnectionStatus::MiniRtcConnectionClosed;
   std::atomic<MiniRtcTraversalMode> traversal_mode_{MiniRtcTraversalMode::MiniRtcTraversalUnknown};
+  // Transport-thread write / UI-thread read: steady-clock milliseconds when the
+  // transport first reported Connected for this session; 0 while not connected.
+  // Used for the viewer `stats` uptime (an observed duration, not a config).
+  std::atomic<int64_t> connected_at_ms_{0};
   int fps_ = 0;
   int frame_count_ = 0;
   std::chrono::steady_clock::time_point fps_sample_start_{};
@@ -272,10 +277,11 @@ struct RemoteSession {
       frame_count_ = 0;
       return;
     }
-    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-        now - fps_sample_start_).count();
-    if (elapsed >= 1000) {
-      fps_ = static_cast<int>(std::lround(frame_count_ * 1000.0 / elapsed));
+    const auto elapsed = now - fps_sample_start_;
+    if (elapsed >= std::chrono::milliseconds(1000)) {
+      fps_ = viewer::FpsFromFrames(
+          static_cast<uint64_t>(frame_count_),
+          std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed));
       frame_count_ = 0;
       fps_sample_start_ = now;
     }

@@ -59,6 +59,8 @@
 #include "viewer/hook_session_controller.h"
 #include "viewer/pop_key.h"
 #include "viewer/ui_thread.h"
+#include "viewer/viewer_stats.h"
+#include "runtime/viewer_stats_session.h"
 #include "filesystem_utf8.h"
 #include "localization.h"
 #include "platform.h"
@@ -2929,6 +2931,7 @@ void GuiApplication::StartViewerControl() {
             }
             active_remote_id_ = req.service;
             viewer_reported_connected_ = false;
+            viewer_stats_log_at_ = {};
             if (viewer_server_)
               viewer_server_->EmitState("connecting", req.service);
             return true;
@@ -3008,12 +3011,16 @@ void GuiApplication::StartViewerControl() {
   };
   hooks.get_stats = [this](viewer::ViewerStats* out, std::string* error) {
     return viewer::OnUiThread([this, out, error]() -> bool {
-      StreamView* view = FindStreamView(active_remote_id_);
-      if (!view) {
-        if (error) *error = "no active stream";
+      // 统计对象是“当前 viewer 会话”的传输/解码计数器，不是窗口配置。
+      // 流窗口还没创建（connecting）时也返回 ok=true，字段表示“尚无数据”；
+      // 只有完全找不到会话（未 connect 或已清理）才返回错误。
+      const auto session = FindRemoteSession(active_remote_id_);
+      if (!session) {
+        if (error) *error = "no active session";
         return false;
       }
-      out->fps = view->confirmed_frame_rate.value_or(0);
+      *out = gui_detail::BuildViewerStats(
+          gui_detail::ObserveViewerStats(*session));
       return true;
     });
   };
@@ -3082,6 +3089,22 @@ void GuiApplication::Tick() {
               MiniRtcConnectionStatus::MiniRtcConnectionConnected) {
         viewer_reported_connected_ = true;
         viewer_server_->EmitState("connected", active_remote_id_);
+      }
+    }
+  }
+  // viewer 统计：控制面存在时每秒打一行 `viewer-stats: {...}` INFO 日志。
+  // 这是 headless（soak/验收不主动查询 socket）下采集真实 fps/码率/RTT 的
+  // 通道；socket 的 `stats` 命令返回同一份字段（viewer/viewer_stats.h）。
+  if (viewer_server_ && !active_remote_id_.empty()) {
+    const auto stats_now = std::chrono::steady_clock::now();
+    if (viewer_stats_log_at_ == std::chrono::steady_clock::time_point{} ||
+        stats_now - viewer_stats_log_at_ >= std::chrono::seconds(1)) {
+      viewer_stats_log_at_ = stats_now;
+      if (const auto session = FindRemoteSession(active_remote_id_)) {
+        const auto stats = gui_detail::BuildViewerStats(
+            gui_detail::ObserveViewerStats(*session, stats_now));
+        LOG_INFO("viewer-stats: {}",
+                 viewer::ViewerStatsLogPayload(stats, active_remote_id_).dump());
       }
     }
   }

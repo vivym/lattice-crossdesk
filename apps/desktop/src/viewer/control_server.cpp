@@ -9,6 +9,7 @@
 #include <cstring>
 
 #include "pop_key.h"
+#include "viewer_stats.h"
 
 namespace crossdesk::viewer {
 
@@ -188,11 +189,10 @@ void ControlServer::HandleLine(const std::string& line) {
     if (!controller_->GetStats(&stats, &error)) {
       resp = {{"id", id}, {"ok", false}, {"error", error}};
     } else {
-      resp = {{"id", id},
-              {"ok", true},
-              {"fps", stats.fps},
-              {"kbps", stats.kbps},
-              {"rtt_ms", stats.rtt_ms}};
+      // 旧字段 fps/kbps/rtt_ms 仍在顶层（proto 1 兼容）；新字段只做加法，
+      // 不可用为 null。旧壳忽略未知键，行为不变。
+      resp = {{"id", id}, {"ok", true}};
+      resp.update(ViewerStatsPayload(stats));
     }
   } else if (cmd == "disconnect") {
     if (!controller_->Disconnect(&error)) {
@@ -230,10 +230,9 @@ void ControlServer::EmitState(const std::string& state,
 }
 
 void ControlServer::EmitStats(const ViewerStats& stats) {
-  Emit({{"event", "stats"},
-        {"fps", stats.fps},
-        {"kbps", stats.kbps},
-        {"rtt_ms", stats.rtt_ms}});
+  nlohmann::json event = {{"event", "stats"}};
+  event.update(ViewerStatsPayload(stats));
+  Emit(event);
 }
 
 bool ControlServer::WriteAll(int fd, const std::string& data) {

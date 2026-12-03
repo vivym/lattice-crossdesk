@@ -12,6 +12,8 @@
 #include <mutex>
 #include <optional>
 
+#include "viewer/stats_math.h"
+
 namespace crossdesk::gui_detail {
 // Measured at decode delivery, including wall-only and background sessions.
 // Independent of the selected window's presentation cadence and FPS setting.
@@ -41,7 +43,11 @@ class ReceivedVideoStats {
     ++frames_;
     const double elapsed = std::chrono::duration<double>(now - started_).count();
     if (elapsed >= 1.0) {
-      snapshot_.fps = static_cast<int>(std::lround(frames_ / elapsed));
+      // Shared rounding/boundary behavior with the presentation fps and the
+      // viewer `stats` command (viewer/stats_math.h).
+      snapshot_.fps = viewer::FpsFromFrames(
+          frames_, std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       now - started_));
       frames_ = 0;
       started_ = now;
     }
