@@ -234,6 +234,22 @@ int ConfigCenter::ApplyLoadedConfig() {
   } else {
     signal_server_port_ = 0;
   }
+  // Signaling TLS verification (internal PKI, docs/pki-integration.md §7.1).
+  // Deployment-managed: read only, never persisted, and never logged with
+  // certificate contents.
+  const char* tls_ca_file_value =
+      ini_->GetValue(section_, "tls_ca_file", nullptr);
+  tls_ca_file_ = tls_ca_file_value != nullptr ? tls_ca_file_value : "";
+  const char* tls_hostname_value =
+      ini_->GetValue(section_, "tls_hostname", nullptr);
+  tls_hostname_ = tls_hostname_value != nullptr ? tls_hostname_value : "";
+  tls_insecure_skip_verify_ =
+      ini_->GetBoolValue(section_, "tls_insecure_skip_verify", false);
+  if (tls_insecure_skip_verify_) {
+    LOG_WARN(
+        "Signaling TLS verification is DISABLED (tls_insecure_skip_verify="
+        "true); lab use only");
+  }
   enable_autostart_ =
       ini_->GetBoolValue(section_, "enable_autostart", enable_autostart_);
   enable_daemon_ = ini_->GetBoolValue(section_, "enable_daemon", enable_daemon_);
@@ -911,6 +927,36 @@ std::string ConfigCenter::GetSignalServerHost() const {
 }
 
 int ConfigCenter::GetSignalServerPort() const { return signal_server_port_; }
+
+int ConfigCenter::ApplySignalingTlsOptions(MiniRtcPeerPtr* peer) const {
+  if (peer == nullptr) return -1;
+  if (tls_ca_file_.empty() && tls_hostname_.empty() &&
+      !tls_insecure_skip_verify_) {
+    // Nothing configured: keep MiniRTC's defaults (platform trust store and the
+    // dialed signaling host).
+    return 0;
+  }
+  const int result = MiniRtcSetTlsOptions(
+      peer, tls_ca_file_.empty() ? nullptr : tls_ca_file_.c_str(),
+      tls_hostname_.empty() ? nullptr : tls_hostname_.c_str(),
+      tls_insecure_skip_verify_ ? 1 : 0);
+  if (result != 0) {
+    LOG_ERROR(
+        "Cannot apply signaling TLS options (ca_file={}, hostname={}, "
+        "insecure_skip_verify={})",
+        tls_ca_file_.empty() ? "<platform trust store>" : tls_ca_file_,
+        tls_hostname_.empty() ? "<dialed host>" : tls_hostname_,
+        tls_insecure_skip_verify_);
+    return result;
+  }
+  if (!tls_ca_file_.empty() || !tls_hostname_.empty()) {
+    LOG_INFO(
+        "Signaling TLS verification configured (ca_file={}, hostname={})",
+        tls_ca_file_.empty() ? "<platform trust store>" : tls_ca_file_,
+        tls_hostname_.empty() ? "<dialed host>" : tls_hostname_);
+  }
+  return 0;
+}
 
 std::string ConfigCenter::GetDefaultServerHost() const {
   return signal_server_host_default_;

@@ -394,6 +394,15 @@ int GuiRuntime::CreateConnectionPeer() {
   if (peer_) {
     LOG_INFO("Create peer instance successful");
     LOG_DEBUG("Local client id: [{}]", client_id_);
+    // Internal PKI: append the deployment CA bundle and require the configured
+    // signaling hostname before MiniRtcInit starts the WSS connection. A
+    // rejected configuration fails closed instead of silently connecting with
+    // weaker verification.
+    if (config_center_->ApplySignalingTlsOptions(peer_) != 0) {
+      LOG_ERROR("Refusing to connect: signaling TLS configuration was rejected");
+      MiniRtcDestroyPeer(&peer_);
+      return -1;
+    }
 #ifdef _WIN32
     if (managed_host_frontend_) {
       if (!local_host_) local_host_ = std::make_shared<LocalHostChannel>(false);

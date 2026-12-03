@@ -106,6 +106,12 @@ constexpr EnvSetting kEnvSettings[] = {
      EnvType::kText},
     {"CROSSDESK_SIGNAL_SERVER_PORT", "signal_server_port", "signal_server_port",
      EnvType::kPort},
+    // Signaling TLS verification (internal PKI). Optional deployment knobs:
+    // CA bundle path, expected hostname, and the lab-only verification switch.
+    {"CROSSDESK_TLS_CA_FILE", "tls_ca_file", "tls_ca_file", EnvType::kText},
+    {"CROSSDESK_TLS_HOSTNAME", "tls_hostname", "tls_hostname", EnvType::kText},
+    {"CROSSDESK_TLS_INSECURE_SKIP_VERIFY", "tls_insecure_skip_verify",
+     "tls_insecure_skip_verify", EnvType::kBool},
 };
 
 bool AnyOverridePresent() {

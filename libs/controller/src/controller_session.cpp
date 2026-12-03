@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <display_stream_id.h>
 #include <preview_subscription.h>
@@ -11,6 +12,32 @@
 
 namespace crossdesk {
 using nlohmann::json;
+
+namespace {
+
+// Signaling TLS verification uses the same deployment environment variables as
+// the desktop viewer/host. The controller library has no INI layer, so the
+// environment is the only source here (lab override included).
+int ApplySignalingTlsOptionsFromEnvironment(MiniRtcPeerPtr *peer) {
+  if (!peer) return -1;
+  const char *raw_ca = std::getenv("CROSSDESK_TLS_CA_FILE");
+  const char *raw_hostname = std::getenv("CROSSDESK_TLS_HOSTNAME");
+  const char *raw_insecure = std::getenv("CROSSDESK_TLS_INSECURE_SKIP_VERIFY");
+  const std::string ca = raw_ca != nullptr ? raw_ca : "";
+  const std::string hostname = raw_hostname != nullptr ? raw_hostname : "";
+  bool insecure = false;
+  if (raw_insecure != nullptr) {
+    const std::string value(raw_insecure);
+    insecure = value == "1" || value == "true" || value == "on" ||
+               value == "yes" || value == "enabled";
+  }
+  if (ca.empty() && hostname.empty() && !insecure) return 0;
+  return MiniRtcSetTlsOptions(peer, ca.empty() ? nullptr : ca.c_str(),
+                              hostname.empty() ? nullptr : hostname.c_str(),
+                              insecure ? 1 : 0);
+}
+
+}  // namespace
 ControllerSession::~ControllerSession() { Disconnect(); }
 void ControllerSession::Enqueue(Event e) noexcept {
   try {
@@ -163,6 +190,13 @@ void ControllerSession::Connect(SessionOptions options, std::string device,
   peer_ = MiniRtcCreatePeer(&p);
   if (!peer_) {
     Fail("media_initialization_failed");
+    return;
+  }
+  // Configure signaling TLS verification before MiniRtcInit starts the WSS
+  // connection. A rejected deployment setting fails the session instead of
+  // silently connecting with weaker verification.
+  if (ApplySignalingTlsOptionsFromEnvironment(peer_) != 0) {
+    Fail("signaling_tls_configuration_invalid");
     return;
   }
   MiniRtcAddAudioStream(peer_, kAudioStream);

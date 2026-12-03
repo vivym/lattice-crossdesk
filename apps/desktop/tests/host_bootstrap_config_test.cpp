@@ -47,7 +47,10 @@ void ClearOverrides() {
         "CROSSDESK_SELF_HOSTED", "enable_self_hosted",
         "CROSSDESK_SIGNAL_SERVER_HOST", "signal_server_host",
         "CROSSDESK_SIGNAL_SERVER_PORT", "signal_server_port",
-        "CROSSDESK_CONFIG_FILE", "CROSSDESK_DEVICE_ID_FILE"}) {
+        "CROSSDESK_TLS_CA_FILE", "tls_ca_file", "CROSSDESK_TLS_HOSTNAME",
+        "tls_hostname", "CROSSDESK_TLS_INSECURE_SKIP_VERIFY",
+        "tls_insecure_skip_verify", "CROSSDESK_CONFIG_FILE",
+        "CROSSDESK_DEVICE_ID_FILE"}) {
     SetEnv(name, nullptr);
   }
 }
@@ -151,6 +154,43 @@ void TestConfigSource(const std::filesystem::path& root) {
         "signal server host override");
   SetEnv("CROSSDESK_SIGNAL_SERVER_HOST", nullptr);
   SetEnv("CROSSDESK_SIGNAL_SERVER_PORT", nullptr);
+
+  // Signaling TLS verification (internal PKI): CA bundle, expected hostname and
+  // the lab-only skip switch follow the same env > INI whitelist rules.
+  ClearOverrides();
+  SetEnv("CROSSDESK_TLS_CA_FILE", "/etc/lattice/pki/root-ca.crt");
+  SetEnv("CROSSDESK_TLS_HOSTNAME", "signal.lattice.internal");
+  SetEnv("CROSSDESK_TLS_INSECURE_SKIP_VERIFY", "off");
+  config = crossdesk::viewer::LoadStartupConfig(ini_path);
+  Check(LastValue(config.ini_text, "tls_ca_file") ==
+            "/etc/lattice/pki/root-ca.crt",
+        "TLS CA bundle path override");
+  Check(LastValue(config.ini_text, "tls_hostname") ==
+            "signal.lattice.internal",
+        "TLS expected hostname override");
+  Check(LastValue(config.ini_text, "tls_insecure_skip_verify") == "false",
+        "TLS insecure switch canonicalized to false");
+  Check(config.applied.size() == 3, "three TLS override sources recorded");
+
+  // agent.env style unprefixed keys are accepted and the prefixed variable wins.
+  ClearOverrides();
+  SetEnv("tls_ca_file", "/run/lattice/pki/ca.pem");
+  SetEnv("CROSSDESK_TLS_INSECURE_SKIP_VERIFY", "yes");
+  config = crossdesk::viewer::LoadStartupConfig(ini_path);
+  Check(LastValue(config.ini_text, "tls_ca_file") ==
+            "/run/lattice/pki/ca.pem",
+        "unprefixed tls_ca_file alias applied");
+  Check(LastValue(config.ini_text, "tls_insecure_skip_verify") == "true",
+        "TLS insecure switch accepts yes");
+
+  // Invalid values warn and are ignored, leaving the INI value untouched.
+  ClearOverrides();
+  SetEnv("CROSSDESK_TLS_INSECURE_SKIP_VERIFY", "maybe");
+  config = crossdesk::viewer::LoadStartupConfig(ini_path);
+  Check(HasWarning(config, "CROSSDESK_TLS_INSECURE_SKIP_VERIFY"),
+        "invalid TLS insecure switch reported");
+  Check(LastValue(config.ini_text, "tls_insecure_skip_verify").empty(),
+        "invalid TLS insecure switch leaves the INI untouched");
 
   // A missing INI file is fine: overrides alone still produce a config.
   ClearOverrides();
