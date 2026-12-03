@@ -45,6 +45,41 @@ class ConfigCenter {
   explicit ConfigCenter(const std::string& config_path = "config.ini");
   ~ConfigCenter();
 
+  // 从服务端下发的 INI 文本加载（不读写磁盘；remote 模式下 Save 为空操作）。
+  int LoadFromIniText(const std::string& text);
+  bool remote() const { return remote_; }
+
+  // 方向性传输策略（由控制面签发、客户端执行；host 侧仅纵深防御）
+  // 方向以"客户端视角"定义：client_to_host / host_to_client。
+  void SetIsHost(bool is_host) { is_host_ = is_host; }
+  bool is_host() const { return is_host_; }
+  void SetRemotePolicy(bool clip_c2h, bool clip_h2c, bool file_c2h, bool file_h2c) {
+    clipboard_client_to_host_.store(clip_c2h);
+    clipboard_host_to_client_.store(clip_h2c);
+    file_transfer_client_to_host_.store(file_c2h);
+    file_transfer_host_to_client_.store(file_h2c);
+  }
+  // 本机发送（local→remote）是否允许
+  bool ClipboardSendAllowed() const {
+    return is_host_ ? clipboard_host_to_client_.load() : clipboard_client_to_host_.load();
+  }
+  // 本机接收（remote→local）是否允许
+  bool ClipboardReceiveAllowed() const {
+    return is_host_ ? clipboard_client_to_host_.load() : clipboard_host_to_client_.load();
+  }
+  bool FileSendAllowed() const {
+    return is_host_ ? file_transfer_host_to_client_.load() : file_transfer_client_to_host_.load();
+  }
+  const char* SendDirection() const {
+    return is_host_ ? "host_to_client" : "client_to_host";
+  }
+  const char* ReceiveDirection() const {
+    return is_host_ ? "client_to_host" : "host_to_client";
+  }
+  bool FileReceiveAllowed() const {
+    return is_host_ ? file_transfer_client_to_host_.load() : file_transfer_host_to_client_.load();
+  }
+
   struct StreamWindowSize {
     int width;
     int height;
@@ -140,6 +175,14 @@ class ConfigCenter {
   std::string config_path_;
   struct IniStorage;
   std::unique_ptr<IniStorage> ini_;
+  int ApplyLoadedConfig();
+  bool remote_ = false;
+  bool is_host_ = false;
+  std::atomic<bool> clipboard_client_to_host_{true};
+  std::atomic<bool> clipboard_host_to_client_{true};
+  std::atomic<bool> file_transfer_client_to_host_{true};
+  std::atomic<bool> file_transfer_host_to_client_{true};
+
   const char* section_ = "Settings";
 
   LANGUAGE language_ = LANGUAGE::SYSTEM;

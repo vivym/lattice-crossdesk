@@ -52,6 +52,11 @@
 #include "features/gallery/preview_resolution.h"
 #include "features/input/pointer_motion.h"
 #include "features/input/stream_keyboard_focus.h"
+#include "viewer/config_source.h"
+#include "viewer/control_config.h"
+#include "viewer/control_server.h"
+#include "viewer/hook_session_controller.h"
+#include "viewer/ui_thread.h"
 #include "filesystem_utf8.h"
 #include "localization.h"
 #include "platform.h"
@@ -1271,6 +1276,8 @@ int GuiApplication::Run(bool login_launch) {
   std::string activation_error;
   activation_receiver->Start(activation_error);
 #endif
+  viewer_only_ = viewer::ViewerOnly();
+  no_ui_ = viewer::HostNoUi();
   path_manager_ = std::make_unique<PathManager>("CrossDesk");
   if (!path_manager_) {
     return -1;
@@ -1284,7 +1291,31 @@ int GuiApplication::Run(bool login_launch) {
   cache_path_ = path_manager_->GetCachePath().string();
   announcements_.SetStorageDirectory(path_manager_->GetCachePath() /
                                      "announcement_reads");
-  config_center_ = std::make_unique<ConfigCenter>(cache_path_ + "/config.ini");
+  // 运行配置可由云端下发到 tmpfs（CROSSDESK_CONFIG_FILE），
+  // 设备身份与日志仍留在持久缓存目录，避免每次重启换设备 ID。
+  {
+    const char* override_path = std::getenv("CROSSDESK_CONFIG_FILE");
+    config_file_path_ = (override_path && *override_path)
+                            ? std::string(override_path)
+                            : cache_path_ + "/config.ini";
+  }
+  config_center_ = std::make_unique<ConfigCenter>(config_file_path_);
+  config_center_->SetIsHost(!viewer_only_);
+  if (viewer::RemoteConfigEnabled()) {
+    auto remote = viewer::FetchRemoteConfig();
+    if (remote.ok && config_center_->LoadFromIniText(remote.ini_text) == 0) {
+      remote_config_revision_ = remote.revision;
+      remote_config_text_ = remote.ini_text;
+      LOG_INFO("Remote configuration loaded (revision {})", remote.revision);
+    } else if (!remote.ok) {
+      LOG_WARN("Remote configuration fetch failed: {}", remote.error);
+    }
+  }
+  {
+    std::error_code ec;
+    config_mtime_ = std::filesystem::last_write_time(config_file_path_, ec);
+    config_check_at_ = std::chrono::steady_clock::now();
+  }
 #ifdef _WIN32
   if (SupportsServiceAutostart() && SharedHostIdentity::Configured()) {
     // User-session features attach after unlock; the persistent host keeps
@@ -1392,6 +1423,7 @@ int GuiApplication::Run(bool login_launch) {
   updater_ = std::make_unique<updater::Controller>(path_manager_->GetCachePath());
 #endif
   InitializeUi();
+  StartViewerControl();
   InitializeLan();
 #ifndef __OHOS__
   ui_->activation_receiver = std::move(activation_receiver);
@@ -1409,11 +1441,13 @@ int GuiApplication::Run(bool login_launch) {
   const bool tray_supported = false;
 #endif
   const bool minimized_to_tray =
-      login_launch && tray_supported && MinimizeMainWindowToTray();
-  if (ui_->login_launch_tray.Begin(login_launch, tray_supported,
+      !viewer_only_ && !no_ui_ && login_launch && tray_supported &&
+      MinimizeMainWindowToTray();
+  if (!viewer_only_ && !no_ui_ &&
+      ui_->login_launch_tray.Begin(login_launch, tray_supported,
                                    minimized_to_tray,
                                    std::chrono::steady_clock::now()) ==
-      LoginLaunchTrayPolicy::Action::kShowMainWindow) {
+          LoginLaunchTrayPolicy::Action::kShowMainWindow) {
     PresentInitialMainWindow();
   }
   UpdateTickInterval();
@@ -1654,13 +1688,13 @@ void GuiApplication::InitializeUi() {
   });
   BindMainCallbacks();
   BindMainCallbacks(true);
-  InitializeSystemTray();
+  if (!viewer_only_ && !no_ui_) InitializeSystemTray();
   UpdateLocalization();
   SyncMainWindow();
 }
 
 void GuiApplication::PresentInitialMainWindow() {
-  if (!ui_) {
+  if (viewer_only_ || no_ui_ || !ui_) {
     return;
   }
   ui_->login_launch_tray.Cancel();
@@ -1677,7 +1711,7 @@ void GuiApplication::ShowMainWindow(const std::string& activation_token) {
 #if !defined(__linux__) || defined(__OHOS__)
   (void)activation_token;
 #endif
-  if (!ui_) {
+  if (viewer_only_ || no_ui_ || !ui_) {
     return;
   }
   ui_->login_launch_tray.Cancel();
@@ -2440,7 +2474,7 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
 #if _WIN32 && CROSSDESK_PORTABLE
     portable_service_do_not_remind_ = false;
     main->set_portable_service_do_not_remind(false);
-    if (main->get_gallery_mode()) ui_->main->show();
+    if (!viewer_only_ && !no_ui_ && main->get_gallery_mode()) ui_->main->show();
     StartPortableWindowsServiceInstall();
 #endif
   });
@@ -2639,32 +2673,9 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     props->enable_mouse_control_ = props->control_mouse_;
     SetStreamKeyboardFocus(view, true);
   });
-  stream->on_change_video_settings([&view](int quality, int frame_rate_index,
-                                          int preference) {
-    const auto& props = view.session;
-    if (!props->peer_ ||
-        props->connection_status_.load() != MiniRtcConnectionStatus::MiniRtcConnectionConnected)
-      return;
-    RemoteAction action{};
-    action.type = ControlType::video_settings;
-    if (frame_rate_index < 0 || frame_rate_index >= int(kVideoFrameRates.size())) return;
-    action.vs = {quality, kVideoFrameRates[frame_rate_index], preference};
-    if (!ValidVideoSettings(action.vs) ||
-        (action.vs.frame_rate > 60 && !props->high_frame_rate_supported_))
-      return;
-    {
-      std::lock_guard lock(props->video_settings_mutex_);
-      if (!props->video_settings_supported_) return;
-      action.vs.request_id = props->video_settings_.request_id + 1;
-      const auto message = action.to_json();
-      if (MiniRtcSendReliableDataFrame(props->peer_, message.data(), message.size(),
-                                props->control_data_label_.c_str()) != 0)
-        return;
-      props->video_settings_ = action.vs;
-      props->video_settings_pending_ = true;
-      props->video_settings_failed_ = false;
-      props->video_settings_request_tick_ = SDL_GetTicks();
-    }
+  stream->on_change_video_settings([this, &view](int quality, int frame_rate_index,
+                                                int preference) {
+    ApplyVideoSettingsForView(view, quality, frame_rate_index, preference, nullptr);
   });
   stream->on_change_remote_resolution([this, &view](int index) {
     const auto& props = view.session;
@@ -2788,13 +2799,193 @@ void GuiApplication::UpdateTickInterval() {
     ui_->timer.start(slint::TimerMode::Repeated, interval, [this] { Tick(); });
 }
 
+bool GuiApplication::ApplyVideoSettingsForView(StreamView& view, int quality,
+                                               int frame_rate_index,
+                                               int preference,
+                                               std::string* error) {
+  const auto& props = view.session;
+  if (!props->peer_ ||
+      props->connection_status_.load() != MiniRtcConnectionStatus::MiniRtcConnectionConnected) {
+    if (error) *error = "not connected";
+    return false;
+  }
+  RemoteAction action{};
+  action.type = ControlType::video_settings;
+  if (frame_rate_index < 0 || frame_rate_index >= int(kVideoFrameRates.size())) {
+    if (error) *error = "invalid frame rate";
+    return false;
+  }
+  action.vs = {quality, kVideoFrameRates[frame_rate_index], preference};
+  if (!ValidVideoSettings(action.vs) ||
+      (action.vs.frame_rate > 60 && !props->high_frame_rate_supported_)) {
+    if (error) *error = "unsupported video settings";
+    return false;
+  }
+  std::lock_guard lock(props->video_settings_mutex_);
+  if (!props->video_settings_supported_) {
+    if (error) *error = "peer does not support video settings";
+    return false;
+  }
+  action.vs.request_id = props->video_settings_.request_id + 1;
+  const auto message = action.to_json();
+  if (MiniRtcSendReliableDataFrame(props->peer_, message.data(), message.size(),
+                                   props->control_data_label_.c_str()) != 0) {
+    if (error) *error = "failed to send video settings";
+    return false;
+  }
+  props->video_settings_ = action.vs;
+  props->video_settings_pending_ = true;
+  props->video_settings_failed_ = false;
+  props->video_settings_request_tick_ = SDL_GetTicks();
+  return true;
+}
+
+void GuiApplication::StartViewerControl() {
+  const std::string socket_path = viewer::ControlSocketPath();
+  if (socket_path.empty()) return;
+  viewer::ViewerHooks hooks;
+  hooks.connect = [this](const viewer::ConnectRequest& req, std::string* error) {
+    return viewer::OnUiThread([this, &req, error]() -> bool {
+      const int rc = ConnectTo(req.service, req.ticket.c_str(), false);
+      if (rc != 0) {
+        if (error) *error = "connect failed: " + std::to_string(rc);
+        return false;
+      }
+      active_remote_id_ = req.service;
+      viewer_reported_connected_ = false;
+      if (viewer_server_) viewer_server_->EmitState("connecting", req.service);
+      return true;
+    });
+  };
+  hooks.set_policy = [this](const viewer::TransferPolicy& policy,
+                            std::string* error) {
+    return viewer::OnUiThread([this, policy, error]() -> bool {
+      if (!config_center_) {
+        if (error) *error = "no config center";
+        return false;
+      }
+      config_center_->SetRemotePolicy(
+          policy.clipboard_client_to_host, policy.clipboard_host_to_client,
+          policy.file_transfer_client_to_host,
+          policy.file_transfer_host_to_client);
+      LOG_INFO(
+          "Transfer policy applied: clipboard c2h={} h2c={} file c2h={} h2c={}",
+          policy.clipboard_client_to_host, policy.clipboard_host_to_client,
+          policy.file_transfer_client_to_host,
+          policy.file_transfer_host_to_client);
+      return true;
+    });
+  };
+  hooks.set_stream = [this](int fps, int max_kbps, std::string* error) {
+    return viewer::OnUiThread([this, fps, max_kbps, error]() -> bool {
+      StreamView* view = FindStreamView(active_remote_id_);
+      if (!view) {
+        if (error) *error = "no active stream";
+        return false;
+      }
+      int fps_index = 0;
+      for (size_t i = 0; i < kVideoFrameRates.size(); ++i) {
+        if (kVideoFrameRates[i] == fps) { fps_index = int(i); break; }
+      }
+      int quality = 2;
+      if (max_kbps > 0) {
+        quality = max_kbps <= 1500 ? 0 : max_kbps <= 4000 ? 1 : max_kbps <= 8000 ? 2 : 3;
+      }
+      return ApplyVideoSettingsForView(*view, quality, fps_index, 1, error);
+    });
+  };
+  hooks.set_title = [this](const std::string& title, std::string* error) {
+    return viewer::OnUiThread([this, &title, error]() -> bool {
+      StreamView* view = FindStreamView(active_remote_id_);
+      if (!view) {
+        if (error) *error = "no active stream";
+        return false;
+      }
+      view->window->set_session_title(slint::SharedString(title));
+      return true;
+    });
+  };
+  hooks.get_stats = [this](viewer::ViewerStats* out, std::string* error) {
+    return viewer::OnUiThread([this, out, error]() -> bool {
+      StreamView* view = FindStreamView(active_remote_id_);
+      if (!view) {
+        if (error) *error = "no active stream";
+        return false;
+      }
+      out->fps = view->confirmed_frame_rate.value_or(0);
+      return true;
+    });
+  };
+  hooks.disconnect = [this](std::string* error) {
+    return viewer::OnUiThread([this, error]() -> bool {
+      if (active_remote_id_.empty()) {
+        if (error) *error = "not connected";
+        return false;
+      }
+      DisconnectSession(active_remote_id_);
+      viewer_reported_connected_ = false;
+      return true;
+    });
+  };
+  hooks.quit = []() { slint::quit_event_loop(); };
+  viewer_bridge_ = std::make_unique<viewer::HookSessionController>(std::move(hooks));
+  viewer_server_ = std::make_unique<viewer::ControlServer>(socket_path, viewer_bridge_.get());
+  std::string error;
+  if (!viewer_server_->Start(&error)) {
+    LOG_ERROR("viewer: cannot start control socket: {}", error);
+    viewer_server_.reset();
+    viewer_bridge_.reset();
+  }
+}
+
 void GuiApplication::Tick() {
+  // 配置热加载：远端模式从控制服务拉取；本地模式监听文件变化。均不重启进程。
+  const auto now_steady = std::chrono::steady_clock::now();
+  if (config_center_ && viewer::RemoteConfigEnabled() &&
+      now_steady - config_check_at_ >= std::chrono::seconds(5)) {
+    config_check_at_ = now_steady;
+    auto remote = viewer::FetchRemoteConfig();
+    if (remote.ok && remote.ini_text != remote_config_text_) {
+      if (config_center_->LoadFromIniText(remote.ini_text) == 0) {
+        remote_config_revision_ = remote.revision;
+        remote_config_text_ = remote.ini_text;
+        LOG_INFO("Configuration reloaded from control (revision {})",
+                 remote.revision);
+      }
+    } else if (!remote.ok) {
+      LOG_WARN("Remote config fetch failed: {}", remote.error);
+    }
+  } else if (config_center_ && !viewer::RemoteConfigEnabled() &&
+             !config_file_path_.empty() &&
+             now_steady - config_check_at_ >= std::chrono::seconds(5)) {
+    config_check_at_ = now_steady;
+    std::error_code ec;
+    const auto mtime = std::filesystem::last_write_time(config_file_path_, ec);
+    if (!ec && mtime != config_mtime_) {
+      config_mtime_ = mtime;
+      if (config_center_->Load() == 0) {
+        LOG_INFO("Configuration reloaded from disk (live apply)");
+      } else {
+        LOG_WARN("Configuration reload failed");
+      }
+    }
+  }
 #if _WIN32
   if (ui_) {
     ui_->session_end.Start();  // Retry a transient native-window creation failure.
     if (ui_->session_end.Ending()) exit_ = true;
   }
 #endif
+  if (viewer_server_ && !active_remote_id_.empty() && !viewer_reported_connected_) {
+    if (StreamView* view = FindStreamView(active_remote_id_)) {
+      if (view->session &&
+          view->session->connection_status_.load() ==
+              MiniRtcConnectionStatus::MiniRtcConnectionConnected) {
+        viewer_reported_connected_ = true;
+        viewer_server_->EmitState("connected", active_remote_id_);
+      }
+    }
+  }
   if (exit_) {
     UpdateTickInterval();
     BeginShutdown();
@@ -3019,10 +3210,12 @@ void GuiApplication::Tick() {
       if (ui_->login_launch_tray.CompleteRetry(MinimizeMainWindowToTray(),
                                                poll_time) ==
           LoginLaunchTrayPolicy::Action::kShowMainWindow) {
-        LOG_WARN(
-            "System tray did not become ready during login startup; showing "
-            "main window");
-        PresentInitialMainWindow();
+        if (!viewer_only_) {
+          LOG_WARN(
+              "System tray did not become ready during login startup; showing "
+              "main window");
+          PresentInitialMainWindow();
+        }
       }
     }
   }

@@ -1,5 +1,7 @@
 #include "config_center.h"
 
+#include <cstdlib>
+
 #include <algorithm>
 #include <charconv>
 #include <chrono>
@@ -83,7 +85,9 @@ int ReadStartingBitrate(const CSimpleIniA& ini, const char* section,
 ConfigCenter::ConfigCenter(const std::string& config_path)
     : config_path_(config_path), ini_(std::make_unique<IniStorage>()) {
   ini_->SetUnicode(true);
-  Load();
+  // 配置由控制服务下发（CROSSDESK_CONFIG_URL）时不读磁盘，避免本地篡改。
+  remote_ = std::getenv("CROSSDESK_CONFIG_URL") != nullptr;
+  if (!remote_) Load();
 }
 
 ConfigCenter::~ConfigCenter() {}
@@ -115,6 +119,10 @@ int ConfigCenter::Load() {
     return -1;
   }
 
+  return ApplyLoadedConfig();
+}
+
+int ConfigCenter::ApplyLoadedConfig() {
   bool persist_config_migration = false;
   // Hardware codecs are always preferred, with software fallback in MiniRTC.
   persist_config_migration |= ini_->Delete(section_, "hardware_video_codec");
@@ -269,6 +277,15 @@ int ConfigCenter::Load() {
       section_, "last_presented_release",
       ini_->GetValue(section_, "sponsorship_prompt_dismissed_version", ""));
 
+  clipboard_client_to_host_.store(
+      ini_->GetBoolValue(section_, "clipboard_client_to_host", true));
+  clipboard_host_to_client_.store(
+      ini_->GetBoolValue(section_, "clipboard_host_to_client", true));
+  file_transfer_client_to_host_.store(
+      ini_->GetBoolValue(section_, "file_transfer_client_to_host", true));
+  file_transfer_host_to_client_.store(
+      ini_->GetBoolValue(section_, "file_transfer_host_to_client", true));
+
   const char* file_transfer_save_path_value =
       ini_->GetValue(section_, "file_transfer_save_path", nullptr);
   if (file_transfer_save_path_value != nullptr &&
@@ -285,7 +302,17 @@ int ConfigCenter::Load() {
   return 0;
 }
 
+int ConfigCenter::LoadFromIniText(const std::string& text) {
+  ini_->Reset();
+  if (ini_->LoadData(text.c_str(), static_cast<int>(text.size())) < 0) {
+    LOG_ERROR("Cannot parse remote configuration");
+    return -1;
+  }
+  return ApplyLoadedConfig();
+}
+
 int ConfigCenter::CommitIni(bool warn_only) {
+  if (remote_) return 0;
   // Write beside the destination and rename only after a complete save. A
   // failed write must not truncate the last usable configuration.
   const auto log_failure = [warn_only](const std::string& message) {
@@ -335,6 +362,7 @@ int ConfigCenter::StoreValues(
 }
 
 int ConfigCenter::Save() {
+  if (remote_) return 0;  // 远端配置模式：只读视图，不落盘
   ini_->SetLongValue(section_, "language", LanguageSettingValue(language_));
   ini_->SetValue(section_, "connection_mode",
                 connection_mode_ == CONNECTION_MODE::DIRECT_IP ? "ip" : "id");

@@ -9,7 +9,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <functional>
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
@@ -26,6 +30,10 @@ namespace crossdesk {
 
 class UpdateChecker;
 namespace updater { class Controller; }
+namespace viewer {
+class ControlServer;
+class HookSessionController;
+}  // namespace viewer
 
 // Slint application shell. GuiRuntime remains the owner of transport, media,
 // device, clipboard, transfer and settings behavior.
@@ -43,6 +51,21 @@ private:
   struct SlintUi;
   struct StreamView;
   StreamView* FindStreamView(const std::string& id);
+  void StartViewerControl();
+  bool ApplyVideoSettingsForView(StreamView& view, int quality,
+                                 int frame_rate_index, int preference,
+                                 std::string* error);
+  std::unique_ptr<viewer::ControlServer> viewer_server_;
+  std::unique_ptr<viewer::HookSessionController> viewer_bridge_;
+  std::string active_remote_id_;
+  bool viewer_reported_connected_ = false;
+  bool viewer_only_ = false;
+  bool no_ui_ = false;
+  int64_t remote_config_revision_ = -1;
+  std::string remote_config_text_;
+  std::string config_file_path_;
+  std::filesystem::file_time_type config_mtime_{};
+  std::chrono::steady_clock::time_point config_check_at_{};
   struct CursorDeliveryState {
     CursorState last_sent{};
     bool has_sent = false;

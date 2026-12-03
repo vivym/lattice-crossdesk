@@ -43,6 +43,7 @@
 #include "SimpleIni.h"
 #include "platform/linux/headless/headless_console.h"
 #include "platform/linux/headless/headless_session.h"
+#include "viewer/control_config.h"
 #include "platform/linux/privacy/privacy_guard.h"
 #include "platform/linux/runtime_daemon.h"
 #endif
@@ -250,6 +251,13 @@ static bool HasArgument(int argc, char* argv[], const char* argument) {
   return false;
 }
 
+static const char* ArgumentValue(int argc, char* argv[], const char* argument) {
+  for (int i = 1; i + 1 < argc; ++i) {
+    if (std::strcmp(argv[i], argument) == 0) return argv[i + 1];
+  }
+  return nullptr;
+}
+
 static crossdesk::platform::InstanceResult AcquireInstance(
     crossdesk::platform::SingleInstanceGuard& guard,
     crossdesk::platform::InstanceRole role) {
@@ -310,14 +318,21 @@ static int RunApplication(int argc, char* argv[], bool login_launch) {
   bool enable_daemon = false;
   if (path_manager) {
     std::string cache_path = path_manager->GetCachePath().string();
-    crossdesk::ConfigCenter config_center(cache_path + "/config.ini");
-    enable_daemon = config_center.IsEnableDaemon();
+    // 远端配置模式（CROSSDESK_CONFIG_URL）下不读本地文件。
+    if (std::getenv("CROSSDESK_CONFIG_URL") == nullptr) {
+      const char* config_override = std::getenv("CROSSDESK_CONFIG_FILE");
+      const std::string config_file =
+          (config_override && *config_override) ? std::string(config_override)
+                                                : cache_path + "/config.ini";
+      crossdesk::ConfigCenter config_center(config_file);
+      enable_daemon = config_center.IsEnableDaemon();
 #if defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
-    if (!config_center.MigrateAutostart()) {
-      crossdesk::get_logger()->warn(
-          "Could not migrate the legacy autostart entry");
-    }
+      if (!config_center.MigrateAutostart()) {
+        crossdesk::get_logger()->warn(
+            "Could not migrate the legacy autostart entry");
+      }
 #endif
+    }
   }
 
 #ifdef __linux__
@@ -344,6 +359,21 @@ static int RunApplication(int argc, char* argv[], bool login_launch) {
     crossdesk::get_logger()->warn("Could not start daemon: {}", daemon_error);
   }
 #endif
+  if (const char* control_socket = ArgumentValue(argc, argv, "--control-socket")) {
+    crossdesk::viewer::SetControlSocketPath(control_socket);
+  }
+  if (HasArgument(argc, argv, "--viewer")) {
+    crossdesk::viewer::SetViewerOnly(true);
+  }
+  if (HasArgument(argc, argv, "--no-ui")) {
+    crossdesk::viewer::SetHostNoUi(true);
+  }
+  if (crossdesk::viewer::ViewerOnly() &&
+      crossdesk::viewer::ControlSocketPath().empty()) {
+    std::fprintf(stderr,
+                 "crossdesk-viewer: --viewer requires --control-socket <path>\n");
+    return 2;
+  }
   crossdesk::Render render;
   const int result = render.Run(login_launch);
 #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
