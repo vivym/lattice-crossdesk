@@ -82,12 +82,15 @@ int ReadStartingBitrate(const CSimpleIniA& ini, const char* section,
 
 }  // namespace
 
-ConfigCenter::ConfigCenter(const std::string& config_path)
-    : config_path_(config_path), ini_(std::make_unique<IniStorage>()) {
+ConfigCenter::ConfigCenter(const std::string& config_path,
+                           bool in_memory_only)
+    : config_path_(config_path),
+      ini_(std::make_unique<IniStorage>()),
+      in_memory_only_(in_memory_only) {
   ini_->SetUnicode(true);
-  // 配置由控制服务下发（CROSSDESK_CONFIG_URL）时不读磁盘，避免本地篡改。
-  remote_ = std::getenv("CROSSDESK_CONFIG_URL") != nullptr;
-  if (!remote_) Load();
+  // 内存模式（lattice-agent 的 agent.env / --config-file）下不读写本地文件，
+  // 避免本地篡改，也避免把部署下发的值落盘。
+  if (!in_memory_only_) Load();
 }
 
 ConfigCenter::~ConfigCenter() {}
@@ -305,14 +308,14 @@ int ConfigCenter::ApplyLoadedConfig() {
 int ConfigCenter::LoadFromIniText(const std::string& text) {
   ini_->Reset();
   if (ini_->LoadData(text.c_str(), static_cast<int>(text.size())) < 0) {
-    LOG_ERROR("Cannot parse remote configuration");
+    LOG_ERROR("Cannot parse in-memory configuration");
     return -1;
   }
   return ApplyLoadedConfig();
 }
 
 int ConfigCenter::CommitIni(bool warn_only) {
-  if (remote_) return 0;
+  if (in_memory_only_) return 0;
   // Write beside the destination and rename only after a complete save. A
   // failed write must not truncate the last usable configuration.
   const auto log_failure = [warn_only](const std::string& message) {
@@ -362,7 +365,7 @@ int ConfigCenter::StoreValues(
 }
 
 int ConfigCenter::Save() {
-  if (remote_) return 0;  // 远端配置模式：只读视图，不落盘
+  if (in_memory_only_) return 0;  // 内存配置模式：只读视图，不落盘
   ini_->SetLongValue(section_, "language", LanguageSettingValue(language_));
   ini_->SetValue(section_, "connection_mode",
                 connection_mode_ == CONNECTION_MODE::DIRECT_IP ? "ip" : "id");

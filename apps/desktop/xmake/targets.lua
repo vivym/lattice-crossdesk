@@ -205,6 +205,20 @@ function setup_targets()
         set_default(false)
         add_files("apps/desktop/tests/repository_structure_test.cpp")
 
+    if is_os("linux") then
+        -- Managed-host startup configuration (env whitelist over an optional
+        -- INI file) and the atomic CrossDesk device-id export. Pure POSIX
+        -- logic, no GUI dependencies, so it can build without Slint/MiniRTC.
+        target("host_bootstrap_config_test")
+            set_kind("binary")
+            set_default(false)
+            add_includedirs("apps/desktop/src")
+            add_files("apps/desktop/tests/host_bootstrap_config_test.cpp",
+                "apps/desktop/src/viewer/config_source.cpp",
+                "apps/desktop/src/viewer/device_id_file.cpp",
+                "apps/desktop/src/viewer/control_config.cpp")
+    end
+
     target("connection_status_protocol_test")
         set_kind("binary")
         set_default(false)

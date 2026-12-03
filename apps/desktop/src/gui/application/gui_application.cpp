@@ -1292,24 +1292,27 @@ int GuiApplication::Run(bool login_launch) {
   cache_path_ = path_manager_->GetCachePath().string();
   announcements_.SetStorageDirectory(path_manager_->GetCachePath() /
                                      "announcement_reads");
-  // 运行配置可由云端下发到 tmpfs（CROSSDESK_CONFIG_FILE），
-  // 设备身份与日志仍留在持久缓存目录，避免每次重启换设备 ID。
-  {
-    const char* override_path = std::getenv("CROSSDESK_CONFIG_FILE");
-    config_file_path_ = (override_path && *override_path)
-                            ? std::string(override_path)
-                            : cache_path_ + "/config.ini";
-  }
-  config_center_ = std::make_unique<ConfigCenter>(config_file_path_);
+  // 运行配置来源（M1）：--config-file > CROSSDESK_CONFIG_FILE > 缓存 config.ini。
+  // 托管主机（--no-ui / lattice-agent 的 agent.env）下配置只在内存生效：
+  // env 白名单 > INI，不读回本地、不落盘；设备身份与日志仍留在持久缓存目录。
+  config_file_path_ =
+      viewer::ResolveConfigFilePath(cache_path_ + "/config.ini");
+  managed_config_ = viewer::ManagedConfigRequested();
+  config_center_ =
+      std::make_unique<ConfigCenter>(config_file_path_, managed_config_);
   config_center_->SetIsHost(!viewer_only_);
-  if (viewer::RemoteConfigEnabled()) {
-    auto remote = viewer::FetchRemoteConfig();
-    if (remote.ok && config_center_->LoadFromIniText(remote.ini_text) == 0) {
-      remote_config_revision_ = remote.revision;
-      remote_config_text_ = remote.ini_text;
-      LOG_INFO("Remote configuration loaded (revision {})", remote.revision);
-    } else if (!remote.ok) {
-      LOG_WARN("Remote configuration fetch failed: {}", remote.error);
+  if (managed_config_) {
+    const auto startup = viewer::LoadStartupConfig(config_file_path_);
+    for (const auto& warning : startup.warnings) LOG_WARN("{}", warning);
+    if (config_center_->LoadFromIniText(startup.ini_text) == 0) {
+      LOG_INFO(
+          "Managed configuration loaded from {} ({} environment override(s), "
+          "base INI {})",
+          startup.config_file, startup.applied.size(),
+          startup.file_found ? "present" : "absent");
+    } else {
+      LOG_ERROR("Cannot apply managed configuration from {}",
+                startup.config_file);
     }
   }
   {
@@ -2966,31 +2969,26 @@ void GuiApplication::StartViewerControl() {
 }
 
 void GuiApplication::Tick() {
-  // 配置热加载：远端模式从控制服务拉取；本地模式监听文件变化。均不重启进程。
+  // 配置热加载：托管模式重新组装 env 覆盖 + INI；本地模式监听文件变化。
+  // 两者都不重启进程、都不落盘（托管模式的 Save/CommitIni 是空操作）。
   const auto now_steady = std::chrono::steady_clock::now();
-  if (config_center_ && viewer::RemoteConfigEnabled() &&
+  if (config_center_ && !config_file_path_.empty() &&
       now_steady - config_check_at_ >= std::chrono::seconds(5)) {
-    config_check_at_ = now_steady;
-    auto remote = viewer::FetchRemoteConfig();
-    if (remote.ok && remote.ini_text != remote_config_text_) {
-      if (config_center_->LoadFromIniText(remote.ini_text) == 0) {
-        remote_config_revision_ = remote.revision;
-        remote_config_text_ = remote.ini_text;
-        LOG_INFO("Configuration reloaded from control (revision {})",
-                 remote.revision);
-      }
-    } else if (!remote.ok) {
-      LOG_WARN("Remote config fetch failed: {}", remote.error);
-    }
-  } else if (config_center_ && !viewer::RemoteConfigEnabled() &&
-             !config_file_path_.empty() &&
-             now_steady - config_check_at_ >= std::chrono::seconds(5)) {
     config_check_at_ = now_steady;
     std::error_code ec;
     const auto mtime = std::filesystem::last_write_time(config_file_path_, ec);
     if (!ec && mtime != config_mtime_) {
       config_mtime_ = mtime;
-      if (config_center_->Load() == 0) {
+      if (managed_config_) {
+        const auto startup = viewer::LoadStartupConfig(config_file_path_);
+        for (const auto& warning : startup.warnings) LOG_WARN("{}", warning);
+        if (config_center_->LoadFromIniText(startup.ini_text) == 0) {
+          LOG_INFO("Managed configuration reloaded from {}",
+                   startup.config_file);
+        } else {
+          LOG_WARN("Managed configuration reload failed");
+        }
+      } else if (config_center_->Load() == 0) {
         LOG_INFO("Configuration reloaded from disk (live apply)");
       } else {
         LOG_WARN("Configuration reload failed");

@@ -35,6 +35,7 @@
 #include "platform/single_instance.h"
 #include "rd_log.h"
 #include "render.h"
+#include "viewer/config_source.h"
 #if CROSSDESK_HAS_UPDATER
 #include "updater/update_platform.h"
 #endif
@@ -291,6 +292,24 @@ static int ExitForExistingInstance(
 }
 
 static int RunApplication(int argc, char* argv[], bool login_launch) {
+  // Runtime mode flags are pure process state; parse them before any
+  // configuration decision so managed-host detection sees `--no-ui`.
+  if (const char* control_socket = ArgumentValue(argc, argv, "--control-socket")) {
+    crossdesk::viewer::SetControlSocketPath(control_socket);
+  }
+  if (HasArgument(argc, argv, "--viewer")) {
+    crossdesk::viewer::SetViewerOnly(true);
+  }
+  if (HasArgument(argc, argv, "--no-ui")) {
+    crossdesk::viewer::SetHostNoUi(true);
+  }
+  if (crossdesk::viewer::ViewerOnly() &&
+      crossdesk::viewer::ControlSocketPath().empty()) {
+    std::fprintf(stderr,
+                 "crossdesk-viewer: --viewer requires --control-socket <path>\n");
+    return 2;
+  }
+
   // The instance guards are held before any configuration or logger is opened.
   auto path_manager = std::make_unique<crossdesk::PathManager>("CrossDesk");
   crossdesk::InitLogger(path_manager->GetLogPath().string());
@@ -318,12 +337,11 @@ static int RunApplication(int argc, char* argv[], bool login_launch) {
   bool enable_daemon = false;
   if (path_manager) {
     std::string cache_path = path_manager->GetCachePath().string();
-    // 远端配置模式（CROSSDESK_CONFIG_URL）下不读本地文件。
-    if (std::getenv("CROSSDESK_CONFIG_URL") == nullptr) {
-      const char* config_override = std::getenv("CROSSDESK_CONFIG_FILE");
+    // 托管配置（--no-ui / --config-file / agent.env 白名单）只在内存中组装：
+    // 这里不读本地 config.ini，daemon/自启动迁移只属于普通本地配置模式。
+    if (!crossdesk::viewer::ManagedConfigRequested()) {
       const std::string config_file =
-          (config_override && *config_override) ? std::string(config_override)
-                                                : cache_path + "/config.ini";
+          crossdesk::viewer::ResolveConfigFilePath(cache_path + "/config.ini");
       crossdesk::ConfigCenter config_center(config_file);
       enable_daemon = config_center.IsEnableDaemon();
 #if defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
@@ -359,21 +377,6 @@ static int RunApplication(int argc, char* argv[], bool login_launch) {
     crossdesk::get_logger()->warn("Could not start daemon: {}", daemon_error);
   }
 #endif
-  if (const char* control_socket = ArgumentValue(argc, argv, "--control-socket")) {
-    crossdesk::viewer::SetControlSocketPath(control_socket);
-  }
-  if (HasArgument(argc, argv, "--viewer")) {
-    crossdesk::viewer::SetViewerOnly(true);
-  }
-  if (HasArgument(argc, argv, "--no-ui")) {
-    crossdesk::viewer::SetHostNoUi(true);
-  }
-  if (crossdesk::viewer::ViewerOnly() &&
-      crossdesk::viewer::ControlSocketPath().empty()) {
-    std::fprintf(stderr,
-                 "crossdesk-viewer: --viewer requires --control-socket <path>\n");
-    return 2;
-  }
   crossdesk::Render render;
   const int result = render.Run(login_launch);
 #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
@@ -512,6 +515,12 @@ int main(int argc, char* argv[]) {
   }
 #endif
 
+  // `--config-file` selects the INI base for deployment-managed hosts. Parse it
+  // before display/console setup so every configuration consumer agrees.
+  if (const char* config_file = ArgumentValue(argc, argv, "--config-file")) {
+    crossdesk::viewer::SetConfigFileOverride(config_file);
+  }
+
   using crossdesk::platform::InstanceResult;
 #if CROSSDESK_HAS_UPDATER
   // Installer CLI commands above stay available during maintenance. Ordinary
@@ -542,7 +551,11 @@ int main(int argc, char* argv[]) {
   const int exit_code = crossdesk::RunWithLinuxDisplay(
       argc, argv, [&] { return RunApplication(argc, argv, login_launch); }, [&] {
         crossdesk::PathManager paths("CrossDesk");
-        if (console.Enable(paths.GetLogPath(), paths.GetCachePath() / "config.ini")) return true;
+        // Same resolution as the GUI: --config-file > CROSSDESK_CONFIG_FILE >
+        // cache/config.ini (the file is optional for managed hosts).
+        const std::string config_file = crossdesk::viewer::ResolveConfigFilePath(
+            (paths.GetCachePath() / "config.ini").string());
+        if (console.Enable(paths.GetLogPath(), config_file)) return true;
         std::cerr << "无法初始化日志或控制台，启动失败。\n";
         return false;
       });

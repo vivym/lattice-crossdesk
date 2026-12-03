@@ -1,0 +1,50 @@
+[Unit]
+Description=CrossDesk host (no UI, managed by lattice-agent)
+Documentation=file:/opt/crossdesk/README.md
+After=crossdesk-xorg.service lattice-agent.service
+Requires=crossdesk-xorg.service
+Wants=lattice-agent.service
+
+# 启动顺序：lattice-agent 的 ExecStartPre=bootstrap 先把控制面下发的实例属性写成
+# /run/lattice/agent.env（KEY=VALUE），本单元随后用 EnvironmentFile 读取同一份
+# 文件；lattice-agent.service 里也有 Before=crossdesk-host.service，两者互为保障。
+# agent 未运行/agent.env 缺失时（- 前缀）CrossDesk 用内置默认值启动，不阻塞
+# Xorg 桌面；此时设备 ID 无法上报，机器保持 enrolled（终端可用、桌面不可用）。
+
+[Service]
+Type=simple
+Environment=DISPLAY=:99
+Environment=LD_LIBRARY_PATH=/usr/lib/crossdesk
+Environment=HOME=/root
+
+# 托管配置来源（M1）：agent.env 白名单键 > 可选 INI。配置只在内存生效，不落盘。
+# 白名单（agent.env 里的 KEY / 或 CROSSDESK_KEY 形式，前者兼容 lattice-agent
+# 的 bootstrap 输出，后者用于逐项覆盖）：
+#   auto_virtual_display / CROSSDESK_AUTO_VIRTUAL_DISPLAY            true|false
+#   lock_on_disconnect   / CROSSDESK_LOCK_ON_DISCONNECT              true|false
+#   enable_turn          / CROSSDESK_ENABLE_TURN                     true|false
+#   video_encode_format  / CROSSDESK_VIDEO_ENCODE_FORMAT             0|1（h264/h265、av1）
+#   turn_mode            / CROSSDESK_TURN_MODE                       0..3（off/auto/udp/tcp）
+EnvironmentFile=-/run/lattice/agent.env
+
+# 可选 INI 基线（默认 $HOME/.cache/CrossDesk/config.ini）。托管模式下只读：
+# 不写回，也不因本地文件变化覆盖 env。信号服务地址等非白名单项可放这里。
+#Environment=CROSSDESK_CONFIG_FILE=/etc/crossdesk/config.ini
+
+# 信令服务地址（自建部署必需；也可由 bootstrap 白名单下发或写在 INI 中）
+#Environment=CROSSDESK_SELF_HOSTED=true
+#Environment=CROSSDESK_SIGNAL_SERVER_HOST=crossdesk.example.com
+#Environment=CROSSDESK_SIGNAL_SERVER_PORT=9099
+
+# CrossDesk 设备 ID 输出给 lattice-agent（agent 侧 --desk-device-file 用同一路径）。
+# 默认 /run/crossdesk/device-id；RuntimeDirectory 保证目录存在且为 0755。
+#Environment=CROSSDESK_DEVICE_ID_FILE=/run/crossdesk/device-id
+RuntimeDirectory=crossdesk
+RuntimeDirectoryMode=0755
+
+ExecStart=/opt/crossdesk/crossdesk-host --no-ui --headless-display :99
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
