@@ -100,7 +100,8 @@ void GuiRuntime::HandlePendingRejoins() {
   {
     std::shared_lock lock(remote_sessions_mutex_);
     for (const auto& [_, props] : remote_sessions_) {
-      if (props && props->rejoin_ && !props->closing_)
+      if (props && props->rejoin_ && !props->closing_ &&
+          props->pop_auth_.empty())
         pending.push_back(props);
     }
   }
@@ -368,6 +369,7 @@ void GuiRuntime::CloseRemoteSession(std::shared_ptr<RemoteSession> props) {
   }
   props->connection_established_ = false;
   props->streaming_ = false;
+  props->pop_auth_ = PopJoinAuth{};
   props->connection_status_.store(MiniRtcConnectionStatus::MiniRtcConnectionClosed);
   std::shared_ptr<std::vector<unsigned char>> frame_snapshot;
   int video_width = 0;
@@ -657,9 +659,37 @@ std::shared_ptr<GuiRuntime::RemoteSession> GuiRuntime::FindRemoteSession(
   return it->second;
 }
 
+int GuiRuntime::ConnectWithPopTicket(const std::string& remote_id,
+                                     const std::string& ticket,
+                                     const std::string& cnf_sig, int64_t cnf_ts,
+                                     std::string* error) {
+  if (remote_id.empty() || ticket.empty() || cnf_sig.empty() || cnf_ts <= 0) {
+    if (error) *error = "invalid PoP join material";
+    return -1;
+  }
+  // MiniRTC caps the merged join-extra object at 8 KiB; leave room for the
+  // JSON envelope around the ticket (cnf_sig + cnf_ts + keys).
+  static constexpr size_t kMaxPopTicketBytes = 8000;
+  if (ticket.size() > kMaxPopTicketBytes) {
+    if (error) *error = "ticket too large for the join request";
+    return -1;
+  }
+  if (session_cleanup_tasks_.count(remote_id)) {
+    // The previous peer still owns the signaling socket; a deferred retry would
+    // have to re-sign with a fresh cnf_ts. The shell can simply retry.
+    if (error) *error = "previous session is still closing; retry";
+    return -1;
+  }
+  const PopJoinAuth pop{ticket, cnf_sig, cnf_ts};
+  return ConnectTo(remote_id, /*password=*/nullptr,
+                   /*remember_password=*/false,
+                   /*bypass_presence_check=*/true,
+                   /*background=*/false, &pop);
+}
+
 int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
                           bool remember_password, bool bypass_presence_check,
-                          bool background) {
+                          bool background, const PopJoinAuth* pop_auth) {
   // Do not recreate a failed peer or send another probe during a server cooldown.
   if (const auto current = FindRemoteSession(remote_id);
       current && current->connection_auth_.Get().retry_after > 0) {
@@ -676,8 +706,8 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
   }
   // Wall requests, including deferred reconnects, must not replace the single
   // interactive presence probe. Join reports availability for each session.
-  if (!background && !bypass_presence_check && !DetachedHostFrontend() && (!password || !*password) &&
-      !device_presence_cache_.IsOnline(remote_id)) {
+  if (!background && !bypass_presence_check && !DetachedHostFrontend() && !pop_auth &&
+      (!password || !*password) && !device_presence_cache_.IsOnline(remote_id)) {
     int ret = RequestSingleDevicePresence(remote_id, password,
                                           remember_password);
     if (ret != 0 && DetachedHostFrontend()) {
@@ -722,6 +752,15 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
       if (status == MiniRtcConnectionStatus::MiniRtcConnectionDisconnected ||
           status == MiniRtcConnectionStatus::MiniRtcConnectionFailed ||
           status == MiniRtcConnectionStatus::MiniRtcConnectionClosed) {
+        if (pop_auth) {
+          // A deferred password reconnect cannot carry PoP material: cnf_ts
+          // expires and the jti is single-use. Close and let the shell retry
+          // with a freshly issued ticket.
+          CloseRemoteSession(stale);
+          LOG_INFO("PoP session for [{}] ended; waiting for a new ticket",
+                   remote_id);
+          return -1;
+        }
         // The recreated session starts with an empty password; callers that
         // pass none expect the one stored by the previous attempt to be reused.
         const bool keep_stored_password = !password || !*password;
@@ -746,6 +785,7 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
       if (remote_sessions_.find(remote_id) == remote_sessions_.end()) {
         remote_sessions_[remote_id] = std::make_shared<RemoteSession>();
         auto props = remote_sessions_[remote_id];
+        if (pop_auth) props->pop_auth_ = *pop_auth;
         props->history_store_ = thumbnail_;
         props->history_generation_ = thumbnail_->RecordGeneration(remote_id);
         props->local_id_ = "C-" + std::string(client_id_);
@@ -805,6 +845,7 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
   int ret = -1;
   auto props = FindRemoteSession(remote_id);
   if (!props || props->closing_) return -1;
+  if (pop_auth) props->pop_auth_ = *pop_auth;
   if (background) {
     // This also covers reusing a foreground connection that is awaiting auth.
     props->wall_managed_ = true;
@@ -823,14 +864,43 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
       props->remote_password_[sizeof(props->remote_password_) - 1] = '\0';
     }
 
+    const bool pop_join = !props->pop_auth_.empty();
     // Ask locally before Join; an empty-password round trip is no longer needed.
-    if (!props->connection_auth_.Begin(props->remote_password_)) {
+    // Ticket joins are authorized by the control-plane ticket, not a password.
+    if (!pop_join && !props->connection_auth_.Begin(props->remote_password_)) {
       props->rejoin_ = false;
       return 0;
     }
     props->connection_status_.store(MiniRtcConnectionStatus::MiniRtcConnectionConnecting);
-    std::string remote_id_with_pwd = remote_id + "@" + props->remote_password_;
-    if (props->peer_) {
+    if (props->peer_ && pop_join) {
+      // contracts/ticket.md §3: ticket/cnf_sig/cnf_ts are independent join
+      // fields; password stays reserved for device login. MiniRTC merges the
+      // extra object into the next join_transmission message.
+      const nlohmann::json extra = {
+          {"ticket", props->pop_auth_.ticket},
+          {"cnf_sig", props->pop_auth_.cnf_sig},
+          {"cnf_ts", props->pop_auth_.cnf_ts}};
+      const std::string extra_text = extra.dump();
+      // 0 = 已安装；-1 = peer/null 参数；-2 = 空串/超长/非法 JSON/非 object；
+      // -3 = 含协议保留键（type/user_id/transmission_id/request_id）。
+      ret = MiniRtcSetJoinExtraFields(props->peer_, extra_text.c_str());
+      if (ret == 0)
+        ret = MiniRtcJoinConnection(props->peer_, remote_id.c_str());
+      if (ret != 0) {
+        // A successfully installed value is cleared only when a join request is
+        // built; discard it with "{}" so it can never leak into a later join.
+        // Rejoining a ticket session needs a fresh ticket (one jti per
+        // session), so report the failure to the control plane instead of
+        // entering password retries.
+        MiniRtcSetJoinExtraFields(props->peer_, "{}");
+        props->pop_auth_ = PopJoinAuth{};
+        props->rejoin_ = false;
+        LOG_ERROR("PoP join submit failed, ret={}", ret);
+        return -1;
+      }
+      props->rejoin_ = false;
+    } else if (props->peer_) {
+      std::string remote_id_with_pwd = remote_id + "@" + props->remote_password_;
       ret = MiniRtcJoinConnection(props->peer_, remote_id_with_pwd.c_str());
       if (0 == ret) {
         props->rejoin_ = false;
