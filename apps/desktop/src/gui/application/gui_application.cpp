@@ -53,6 +53,7 @@
 #include "features/input/pointer_motion.h"
 #include "features/input/stream_keyboard_focus.h"
 #include "viewer/config_source.h"
+#include "viewer/connect_ready.h"
 #include "viewer/control_config.h"
 #include "viewer/control_server.h"
 #include "viewer/hook_session_controller.h"
@@ -1266,7 +1267,14 @@ struct GuiApplication::SlintUi {
 };
 
 GuiApplication::GuiApplication() = default;
-GuiApplication::~GuiApplication() = default;
+GuiApplication::~GuiApplication() {
+  // 先让可能还在等待 signaling 的 connect 命令放弃，再显式停掉控制 socket。
+  // viewer_server_ 在成员声明里晚于 viewer_bridge_，析构顺序却相反；显式
+  // Stop() 保证控制线程 join 完成时 connect 钩子（viewer_bridge_ 持有的
+  // std::function）仍然存活。
+  viewer_control_stopping_.store(true);
+  if (viewer_server_) viewer_server_->Stop();
+}
 
 int GuiApplication::Run(bool login_launch) {
 #ifndef __OHOS__
@@ -2856,36 +2864,99 @@ void GuiApplication::StartViewerControl() {
     LOG_INFO("viewer: PoP session key ready");
   }
   viewer::ViewerHooks hooks;
-  hooks.connect = [this](const viewer::ConnectRequest& req, std::string* error) {
-    // 控制线程：从票据 payload 取 jti/machine（不验签）并立刻签名。cnf_ts
-    // 取发起连接的当前 Unix 秒，符合 ticket.md §4 的 ±60s 窗口。
+  hooks.connect = [this](const viewer::ConnectRequest& req, std::string* error,
+                         std::string* code) {
+    // 控制线程：先确认票据可用（只解析 jti/machine，不验签）。票据不可用是
+    // 终态，重试同一张票没有意义，回 TICKET_INVALID 让壳快速失败。
     viewer::PopTicketClaims claims;
-    std::string cnf_sig;
-    const int64_t cnf_ts = viewer::PopNowUnixSeconds();
     std::string ticket_error;
-    if (!viewer::BuildPopJoinAuth(req.ticket, cnf_ts, &claims, &cnf_sig,
-                                  &ticket_error)) {
+    if (!viewer::ParsePopTicketClaims(req.ticket, &claims, &ticket_error)) {
       if (error) *error = "ticket: " + ticket_error;
+      if (code) *code = viewer::kConnectCodeTicketInvalid;
       return false;
     }
     if (claims.machine != req.service) {
       if (error) *error = "ticket machine does not match requested device";
+      if (code) *code = viewer::kConnectCodeTicketInvalid;
       return false;
     }
-    return viewer::OnUiThread([this, &req, error, cnf_ts,
-                               cnf_sig = std::move(cnf_sig)]() -> bool {
-      const int rc =
-          ConnectWithPopTicket(req.service, req.ticket, cnf_sig, cnf_ts, error);
-      if (rc != 0) {
-        if (error && error->empty())
-          *error = "connect failed: " + std::to_string(rc);
+
+    // 现场 e2e §8.1：全新 viewer 的 signaling 首登慢于控制 socket，壳会在
+    // ready 前发 connect，MiniRTC 的 join 本地提交返回 -1。这里在控制线程
+    // 等待 MiniRtcSignalConnected 并对本地提交失败做短退避重试；UI 线程只在
+    // 真正提交 join 的那一次被占用，因此等待期间 Slint 事件循环照常运行
+    // （不阻塞 UI、不持有锁、不切线程），超时才返回 NOT_READY。
+    const viewer::ConnectReadyPolicy policy = viewer::LoadConnectReadyPolicy();
+    LOG_INFO(
+        "viewer: connect [{}] waiting up to {} ms for signaling"
+        " (retry every {} ms)",
+        req.service, policy.timeout_ms, policy.retry_interval_ms);
+
+    const std::function<bool()> signaling_ready = [this]() {
+      return this->signal_connected_.load();
+    };
+    const std::function<bool()> stopping = [this]() {
+      return this->viewer_control_stopping_.load();
+    };
+    const std::function<bool(std::string*)> join =
+        [this, &req](std::string* join_error) -> bool {
+      // 每次尝试都重签：即使预算被调大，cnf_ts 也始终落在服务端 ±60s 窗口内。
+      viewer::PopTicketClaims attempt_claims;
+      std::string attempt_sig;
+      std::string sign_error;
+      const int64_t cnf_ts = viewer::PopNowUnixSeconds();
+      if (!viewer::BuildPopJoinAuth(req.ticket, cnf_ts, &attempt_claims,
+                                    &attempt_sig, &sign_error)) {
+        if (join_error) *join_error = "ticket: " + sign_error;
         return false;
       }
-      active_remote_id_ = req.service;
-      viewer_reported_connected_ = false;
-      if (viewer_server_) viewer_server_->EmitState("connecting", req.service);
-      return true;
-    });
+      // 退出路径可能刚置位；在真正占用 UI 线程前再确认一次，避免把
+      // ControlServer::Stop() 的线程 join 拖在一台已停止的事件循环上。
+      if (viewer_control_stopping_.load()) {
+        if (join_error) *join_error = "viewer is shutting down";
+        return false;
+      }
+      std::string ui_error;
+      const bool joined = viewer::OnUiThread(
+          [this, &req, cnf_ts, attempt_sig = std::move(attempt_sig),
+           &ui_error]() -> bool {
+            const int rc = ConnectWithPopTicket(req.service, req.ticket,
+                                                attempt_sig, cnf_ts, &ui_error);
+            if (rc != 0) {
+              if (ui_error.empty())
+                ui_error = "connect failed: " + std::to_string(rc);
+              return false;
+            }
+            active_remote_id_ = req.service;
+            viewer_reported_connected_ = false;
+            if (viewer_server_)
+              viewer_server_->EmitState("connecting", req.service);
+            return true;
+          });
+      if (!joined && join_error) *join_error = ui_error;
+      return joined;
+    };
+
+    std::string join_error;
+    int join_attempts = 0;
+    const viewer::ConnectWaitResult result = viewer::RunConnectWithRetry(
+        signaling_ready, join, stopping, policy,
+        viewer::DefaultConnectReadyRuntime(), &join_error, &join_attempts);
+    if (result == viewer::ConnectWaitResult::kReady) return true;
+    if (result == viewer::ConnectWaitResult::kAborted) {
+      if (error) *error = "viewer is shutting down";
+      return false;
+    }
+    if (error) {
+      *error = "signaling not ready after " +
+               std::to_string(policy.timeout_ms) + " ms";
+      if (!join_error.empty()) *error += ": " + join_error;
+    }
+    if (code) *code = viewer::kConnectCodeNotReady;
+    LOG_WARN(
+        "viewer: connect [{}] not ready after {} ms ({} join attempt(s)): {}",
+        req.service, policy.timeout_ms, join_attempts, join_error);
+    return false;
   };
   hooks.set_policy = [this](const viewer::TransferPolicy& policy,
                             std::string* error) {
@@ -2957,7 +3028,10 @@ void GuiApplication::StartViewerControl() {
       return true;
     });
   };
-  hooks.quit = []() { slint::quit_event_loop(); };
+  hooks.quit = [this]() {
+    viewer_control_stopping_.store(true);
+    slint::quit_event_loop();
+  };
   viewer_bridge_ = std::make_unique<viewer::HookSessionController>(std::move(hooks));
   viewer_server_ = std::make_unique<viewer::ControlServer>(socket_path, viewer_bridge_.get());
   std::string error;
@@ -3012,6 +3086,9 @@ void GuiApplication::Tick() {
     }
   }
   if (exit_) {
+    // 让仍在等待 signaling ready 的 connect 命令立刻放弃并回 NOT_READY，
+    // 而不是把控制线程/退出流程一起拖到超时。
+    viewer_control_stopping_.store(true);
     UpdateTickInterval();
     BeginShutdown();
     if (ShutdownDrained()) slint::quit_event_loop();

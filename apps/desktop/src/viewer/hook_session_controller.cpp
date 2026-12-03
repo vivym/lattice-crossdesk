@@ -18,9 +18,9 @@ void HookSessionController::SetEventSink(EventSink sink) {
 }
 
 bool HookSessionController::Connect(const ConnectRequest& req,
-                                    std::string* error) {
+                                    std::string* error, std::string* code) {
   if (!hooks_.connect) return Missing("connect", error);
-  return hooks_.connect(req, error);
+  return hooks_.connect(req, error, code);
 }
 
 bool HookSessionController::SetStream(int fps, int max_kbps,

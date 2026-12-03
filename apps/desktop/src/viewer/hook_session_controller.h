@@ -11,7 +11,9 @@
 namespace crossdesk::viewer {
 
 struct ViewerHooks {
-  std::function<bool(const ConnectRequest&, std::string*)> connect;
+  // code：可选的机器可读错误码（如 NOT_READY），由 connect 钩子填充。
+  std::function<bool(const ConnectRequest&, std::string*, std::string* code)>
+      connect;
   std::function<bool(int fps, int max_kbps, std::string*)> set_stream;
   std::function<bool(const TransferPolicy&, std::string*)> set_policy;
   std::function<bool(const std::string& title, std::string*)> set_title;
@@ -25,7 +27,8 @@ class HookSessionController final : public SessionController {
   explicit HookSessionController(ViewerHooks hooks);
 
   void SetEventSink(EventSink sink) override;
-  bool Connect(const ConnectRequest& req, std::string* error) override;
+  bool Connect(const ConnectRequest& req, std::string* error,
+               std::string* code) override;
   bool SetStream(int fps, int max_kbps, std::string* error) override;
   bool SetTitle(const std::string& title, std::string* error) override;
   bool SetPolicy(const TransferPolicy& policy, std::string* error) override;

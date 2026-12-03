@@ -57,6 +57,9 @@ private:
                                  std::string* error);
   std::unique_ptr<viewer::ControlServer> viewer_server_;
   std::unique_ptr<viewer::HookSessionController> viewer_bridge_;
+  // viewer 退出时置位：正在等待 signaling ready 的 connect 命令据此立刻返回
+  // NOT_READY，避免把控制线程和退出流程拖到超时（详见 viewer/connect_ready.h）。
+  std::atomic<bool> viewer_control_stopping_{false};
   std::string active_remote_id_;
   bool viewer_reported_connected_ = false;
   bool viewer_only_ = false;

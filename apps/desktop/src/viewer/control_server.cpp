@@ -138,6 +138,9 @@ void ControlServer::HandleLine(const std::string& line) {
 
   nlohmann::json resp = {{"id", id}, {"ok", true}};
   std::string error;
+  // 可选的机器可读错误码（如 NOT_READY）。只有 connect 失败且实现方给出
+  // 分类时才写进响应；旧壳只读 id/ok/error，未知字段被忽略（proto 仍为 1）。
+  std::string code;
 
   if (cmd == "hello") {
     // PoP 握手：壳在取票前先拿 viewer 的会话公钥（cnf.x）。不依赖 controller。
@@ -158,8 +161,9 @@ void ControlServer::HandleLine(const std::string& line) {
     cr.codec = params.value("codec", "");
     if (cr.service.empty() || cr.ticket.empty()) {
       resp = {{"id", id}, {"ok", false}, {"error", "service and ticket required"}};
-    } else if (!controller_->Connect(cr, &error)) {
+    } else if (!controller_->Connect(cr, &error, &code)) {
       resp = {{"id", id}, {"ok", false}, {"error", error}};
+      if (!code.empty()) resp["code"] = code;
     }
   } else if (cmd == "set_stream") {
     if (!controller_->SetStream(params.value("fps", 0),
