@@ -433,6 +433,14 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
 
         props->connection_established_ = true;
         props->was_connected_ = true;
+        // viewer stats: 记录本次连接开始时刻（steady clock 毫秒），供 uptime。
+        // 只在真正的断开后重新计时，重复的 Connected 回调不会重置起点。
+        if (props->connected_at_ms_.load() == 0) {
+          props->connected_at_ms_.store(
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now().time_since_epoch())
+                  .count());
+        }
         props->recent_connection_dirty_ = true;
         break;
       }
@@ -451,6 +459,8 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
         }
         props->net_traffic_stats_.Reset();
         props->received_video_stats_.Reset();
+        // 断开后 uptime 归零；重连时以新的 Connected 回调重新计时。
+        props->connected_at_ms_.store(0);
         {
           std::lock_guard lock(props->gallery_frame_mutex_);
           props->gallery_video_latency_->Reset();

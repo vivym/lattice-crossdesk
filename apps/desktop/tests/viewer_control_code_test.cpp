@@ -44,6 +44,10 @@ class FakeController final : public crossdesk::viewer::SessionController {
  public:
   void SetEventSink(EventSink sink) override { sink_ = std::move(sink); }
 
+  // true = no live session data yet; the reply must fall back to the proto-1
+  // zero values plus null for every additive field.
+  bool default_stats = false;
+
   bool Connect(const crossdesk::viewer::ConnectRequest& req,
                std::string* error, std::string* code) override {
     if (req.ticket == "not-ready") {
@@ -110,7 +114,37 @@ class FakeController final : public crossdesk::viewer::SessionController {
                  std::string*) override {
     return true;
   }
-  bool GetStats(crossdesk::viewer::ViewerStats*, std::string*) override {
+  bool GetStats(crossdesk::viewer::ViewerStats* out, std::string*) override {
+    if (!out) return false;
+    if (default_stats) {
+      // 尚无会话数据（connecting / 刚 Reset）：只有旧字段的零值和 null。
+      return true;
+    }
+    // 真实统计形状：旧字段 + 新增可选字段（proto 1 只做加法）。
+    out->fps = 59;
+    out->kbps = 8123;
+    out->rtt_ms = 18;
+    out->connected = true;
+    out->uptime_ms = 65000;
+    out->target_fps = 60;
+    out->render_fps = 58;
+    out->video_kbps = 7900;
+    out->audio_kbps = 96;
+    out->data_kbps = 21;
+    out->outbound_kbps = 34;
+    out->rtt_raw_ms = 18.4;
+    out->rtt_smoothed_ms = 17.6;
+    out->video_loss_pct = 1.23;
+    out->video_rtp_packets = 1234;
+    out->audio_rtp_packets = 567;
+    out->width = 1920;
+    out->height = 1080;
+    out->traversal = "p2p";
+    out->connection = "connected";
+    out->srtp = true;
+    out->local_endpoint = "10.0.0.2:41234";
+    out->remote_endpoint = "10.0.0.9:50000";
+    out->stats_age_ms = 420;
     return true;
   }
   bool Disconnect(std::string*) override { return true; }
@@ -295,6 +329,59 @@ int main() {
                   std::string::npos,
           "never-ready: error explains the signaling wait");
   }
+
+  // 9) `stats`：proto 1 的 fps/kbps/rtt_ms 仍在顶层，新增字段只做加法；
+  //    不可用字段为 null（这里由 FakeController 给出全量真实形状）。
+  Check(SendCommand(socket_path, {{"id", 10}, {"cmd", "stats"}}, &response),
+        "send stats");
+  Check(response.value("ok", false) == true, "stats: ok=true");
+  Check(response.value("id", -1) == 10, "stats: id echoed");
+  Check(response.value("fps", -1) == 59, "stats: legacy fps is measured");
+  Check(response.value("kbps", -1) == 8123, "stats: legacy kbps");
+  Check(response.value("rtt_ms", -1) == 18, "stats: legacy rtt_ms");
+  Check(response.value("stats_version", 0) == 2,
+        "stats: stats_version=2");
+  Check(response.value("connected", false), "stats: connected");
+  Check(response.value("render_fps", -1) == 58, "stats: render fps");
+  Check(response.value("target_fps", -1) == 60, "stats: target fps");
+  Check(response.value("video_kbps", -1) == 7900, "stats: video kbps");
+  Check(response.value("audio_kbps", -1) == 96, "stats: audio kbps");
+  Check(response.value("uptime_ms", -1) == 65000, "stats: uptime");
+  Check(response["rtt_raw_ms"].is_number_float() &&
+            response["rtt_raw_ms"].get<double>() == 18.4,
+        "stats: raw rtt");
+  Check(response["srtp"].is_boolean() && response["srtp"].get<bool>(),
+        "stats: transport-confirmed srtp");
+  Check(response.value("traversal", "") == "p2p", "stats: traversal");
+  Check(response.value("connection", "") == "connected",
+        "stats: connection state");
+  Check(response.value("local_endpoint", "") == "10.0.0.2:41234",
+        "stats: local endpoint");
+  Check(!response.contains("event"), "stats: reply is not an event");
+
+  // 10) `stats` 在会话尚无数据时（connecting / 刚 Reset）的形状：旧字段为 0、
+  //     新增字段为 null（不可用不能用猜测值填充），stats_version 不变。
+  controller.default_stats = true;
+  Check(SendCommand(socket_path, {{"id", 11}, {"cmd", "stats"}}, &response),
+        "send stats without session data");
+  Check(response.value("ok", false) == true, "empty stats: ok=true");
+  Check(response.value("fps", -1) == 0, "empty stats: legacy fps=0");
+  Check(response.value("kbps", -1) == 0, "empty stats: legacy kbps=0");
+  Check(response.value("rtt_ms", -1) == 0, "empty stats: legacy rtt_ms=0");
+  Check(response.value("connected", true) == false,
+        "empty stats: connected=false");
+  Check(response.value("stats_version", 0) == 2,
+        "empty stats: stats_version=2");
+  Check(response["uptime_ms"].is_null(), "empty stats: uptime is null");
+  Check(response["video_kbps"].is_null(), "empty stats: video kbps is null");
+  Check(response["rtt_raw_ms"].is_null(), "empty stats: raw rtt is null");
+  Check(response["srtp"].is_null(), "empty stats: srtp is null, not guessed");
+  Check(response["stats_age_ms"].is_null(), "empty stats: stats age is null");
+  Check(response.value("traversal", "") == "unknown",
+        "empty stats: traversal unknown");
+  Check(response.value("connection", "") == "closed",
+        "empty stats: connection closed");
+  controller.default_stats = false;
 
   server.Stop();
   ::unlink(socket_path.c_str());

@@ -726,6 +726,9 @@ void GuiRuntime::ResetRemoteSessionResources(
     std::shared_ptr<RemoteSession> props) {
   props->net_traffic_stats_.Reset();
   props->received_video_stats_.Reset();
+  // A reused session must not carry the previous connection's uptime into the
+  // next one; the next Connected callback starts a fresh clock.
+  props->connected_at_ms_.store(0);
   {
     std::lock_guard lock(props->gallery_frame_mutex_);
     props->gallery_video_latency_->Reset();

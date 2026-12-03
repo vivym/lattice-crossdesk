@@ -7,9 +7,11 @@
 #ifndef _NET_TRAFFIC_STATS_CACHE_H_
 #define _NET_TRAFFIC_STATS_CACHE_H_
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <string>
 
 #include "minirtc.h"
@@ -115,6 +117,16 @@ class NetTrafficStatsCache {
     const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             now.time_since_epoch()).count();
     return last_report > 0 && now_ms - last_report < 3000;
+  }
+
+  // 距最近一次传输报告的时间（毫秒）；尚无报告（或 Reset 后）为 nullopt。
+  // 供 `stats` 命令/周期日志判断 kbps/RTT 是否新鲜，不改变缓存内容。
+  std::optional<int64_t> ReportAgeMs(Clock::time_point now = Clock::now()) const {
+    const auto last_report = last_report_ms_.load(std::memory_order_relaxed);
+    if (last_report <= 0) return std::nullopt;
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            now.time_since_epoch()).count();
+    return std::max<int64_t>(0, now_ms - last_report);
   }
 
   void Reset() {

@@ -60,6 +60,8 @@ private:
   // viewer 退出时置位：正在等待 signaling ready 的 connect 命令据此立刻返回
   // NOT_READY，避免把控制线程和退出流程拖到超时（详见 viewer/connect_ready.h）。
   std::atomic<bool> viewer_control_stopping_{false};
+  // `viewer-stats:` 周期日志的节流时间（仅控制面存在时使用）。
+  std::chrono::steady_clock::time_point viewer_stats_log_at_{};
   std::string active_remote_id_;
   bool viewer_reported_connected_ = false;
   bool viewer_only_ = false;

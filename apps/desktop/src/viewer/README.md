@@ -35,6 +35,9 @@ stats / disconnect / quit），并在 `Tick()` 里推送 `state` 事件；`--vie
 `id`/`ok`/`error` 的含义与之前完全一致。旧壳（只读 `ok`/`error`）会忽略未知字段，行为
 不变；新壳可以用 `code=NOT_READY` 区分“暂时没就绪”（换新票重试）和终态错误。
 
+`stats` 事件保留接口（`ControlServer::EmitStats`），当前 viewer **不主动推送**；
+读取真实统计用 `stats` 命令（同名字段，见下文“stats 命令”）或周期性 INFO 日志。
+
 票据只走 socket，不进 argv（`ps` 可见）。
 
 ### `hello`（取票前握手）
@@ -106,6 +109,110 @@ lattice-pop-v1
   > 字节）。返回非 0 时 viewer 记录日志；`-1`（signaling 不可用）由 `connect`
   > 在预算内短退避重试，重试用尽后返回 `code=NOT_READY`——不降级为口令
   > join，也不把票据塞回 password。
+
+### `stats`（真实 fps / 码率 / RTT，M2 P1-1）
+
+旧实现只回 `fps`=**配置的目标帧率**、`kbps`/`rtt_ms`=0，headless 验收无法量化
+真实媒体质量（soak 只能用线路码率代替）。现在 `stats` 返回 viewer 进程内实测的
+计数器，并保留 proto 1 的三个旧字段（顶层、始终存在、语义不变）：
+
+```json
+→ {"id":11,"cmd":"stats"}
+← {"id":11,"ok":true,
+    "fps":59,"kbps":8123,"rtt_ms":18,
+    "stats_version":2,
+    "connected":true,
+    "uptime_ms":65000,
+    "target_fps":60,
+    "render_fps":58,
+    "video_kbps":7900,"audio_kbps":96,"data_kbps":21,"outbound_kbps":34,
+    "rtt_raw_ms":18.4,"rtt_smoothed_ms":17.6,
+    "video_loss_pct":1.23,
+    "video_rtp_packets":1234,"audio_rtp_packets":567,
+    "width":1920,"height":1080,
+    "traversal":"p2p",
+    "connection":"connected",
+    "srtp":true,
+    "local_endpoint":"10.0.0.2:41234","remote_endpoint":"10.0.0.9:50000",
+    "stats_age_ms":420}
+```
+
+字段、单位与不可用语义（所有键始终出现；`null` = 不可用，尺寸类 `0` = 未知）：
+
+| 字段 | 类型/单位 | 含义与数据源 |
+|---|---|---|
+| `fps` | int, 帧/秒 | **实测解码帧率**（解码投递处计数，含 wall-only/后台会话，不受窗口是否可见影响）。0 = 还没测满一个 1s 窗口 |
+| `kbps` | int, kbit/s | 实测**总接收**码率（video+audio+data，MiniRTC 约 1s 上报的最近区间平均）。0 = 无新鲜报告 |
+| `rtt_ms` | int, 毫秒 | 传输层原始 RTT 取整；0 = 不可用（与旧协议一致；0ms 合法时用 `rtt_raw_ms` 区分） |
+| `stats_version` | int | 统计协议版本，当前 `2`；字段只做加法，控制协议 `proto` 仍为 1 |
+| `connected` | bool | 传输层会话是否 Connected |
+| `uptime_ms` | int/null, 毫秒 | 本次传输层 Connected 至今的时长（重连重新计时） |
+| `target_fps` | int/null, 帧/秒 | 协商/已确认的目标帧率（encoder 目标或预览上限），不是实测值 |
+| `render_fps` | int, 帧/秒 | **实测呈现帧率**（渲染帧计数/时间，流窗口实际呈现）；窗口不可见/未呈现为 0 |
+| `video_kbps` `audio_kbps` `data_kbps` | int/null, kbit/s | 分媒体接收码率 |
+| `outbound_kbps` | int/null, kbit/s | 总发送码率（非送达确认） |
+| `rtt_raw_ms` | number/null, 毫秒（0.1 精度） | 原始 RTT；MiniRTC 用 -1 表示无样本，`null` = 不可用 |
+| `rtt_smoothed_ms` | number/null, 毫秒（0.1 精度） | 展示用 EMA 平滑 RTT；3s 内无新样本为 `null` |
+| `video_loss_pct` | number/null, % | 视频接收丢包率（MiniRTC `loss_rate` 为 [0,1] 比例，这里 ×100）；只在收到视频包后给出 |
+| `video_rtp_packets` `audio_rtp_packets` | int/null, 个 | 累计接收 RTP 包数（从会话建立起算） |
+| `width` `height` | int, 像素 | 最近解码帧尺寸；0 = 还没有帧 |
+| `traversal` | string | 观测到的传输路径：`p2p` / `relay` / `unknown`（中继时没有 relay 跳数，只有二值路径） |
+| `connection` | string | MiniRTC 会话状态 `connecting`/`connected`/`gathering`/`disconnected`/`failed`/`closed`/`incorrect_password`/`no_such_transmission_id`/`remote_unavailable`。公共 API 没有独立 ICE candidate-pair 状态，`gathering`/`connected` 是唯一与 ICE 相关的阶段，此字段是 ICE 状态的最佳近似 |
+| `srtp` | bool/null | 传输层确认的 SRTP；`null` = 没有新鲜报告（不按本地偏好猜） |
+| `local_endpoint` `remote_endpoint` | string | 直连时选中的 ICE 端点（`IPv4:port`/`[IPv6]:port`）；中继/未知为空串 |
+| `stats_age_ms` | int/null, 毫秒 | 距最近一次传输报告的时间；`null` = 本会话还没有报告。>3000ms 视为过期，相关速率/RTT 字段降级为 `null` |
+
+可用性规则：**只有 `connected=true` 且 `stats_age_ms < 3000`** 才输出速率/RTT/
+SRTP/端点；否则新增字段为 `null`、旧字段为 0（`fps` 例外：解码计数本身是本地
+实测，不依赖网络报告，会继续更新）。这样断线后不会把旧值当实时值报出去。
+
+旧壳兼容：`proto` 仍为 1；响应顶层 `id`/`ok` 与 `fps`/`kbps`/`rtt_ms` 不改名、
+不改类型，旧壳只读这三个字段时行为不变；新增键对旧壳是未知字段（忽略）。
+`stats` 是只读命令，不改变连接状态。
+
+周期性日志：viewer 启动时带控制 socket 且已 `connect` 后，`GuiApplication::Tick()`
+每秒打一行 INFO 日志（字段与响应一致，额外带 `"peer"`）：
+
+```
+viewer-stats: {"audio_kbps":96,...,"fps":59,"kbps":8123,"peer":"C-123456789",...,"rtt_ms":18,...}
+```
+
+单行 JSON，soak/验收可直接 `grep 'viewer-stats: '` 后逐行解析，不依赖控制 socket
+客户端。日志与命令返回同一份字段（`viewer/viewer_stats.h`）。
+
+实现位置与数据源：
+
+| 位置 | 作用 |
+|---|---|
+| `viewer/stats_math.h` | 纯函数：帧/窗口→fps（四舍五入、窗口≤0、饱和）、bit/s→kbit/s（500 进位、饱和） |
+| `viewer/viewer_stats.h/.cpp` | 线上 JSON 形态（null/0 规则、double 定点取整）与日志载荷 |
+| `viewer/control_server.cpp` | `stats` 响应 = `{"id","ok"}` + 上述 payload（`resp.update`），旧字段保留 |
+| `gui/runtime/net_traffic_stats_cache.h` | MiniRTC 约 1s 传输报告缓存 + `ReportAgeMs()` 新鲜度 |
+| `gui/runtime/received_video_stats.h` | 解码投递帧计数（真实 fps） |
+| `gui/runtime/remote_session.h` | 呈现帧计数/时间（`UpdatePresentationFps`）、`connected_at_ms_`（uptime） |
+| `gui/runtime/viewer_stats_provider.*` | 观测→快照的纯映射（null/0/降级规则） |
+| `gui/runtime/viewer_stats_session.*` | 从 `RemoteSession` 读计数器的适配层（UI 线程） |
+| `gui/application/gui_application.cpp` | `stats` 钩子（UI 线程）与每秒 `viewer-stats:` 日志 |
+
+单位说明：MiniRTC 的 `MiniRtcNetTrafficStats` 里 `bitrate` 是 **bit/s**，本仓库
+一律换算为 kbit/s（1 kbit = 1000 bit，不按 1024）。RTT 单位毫秒。
+
+未覆盖（数据源限制，未改 minirtc 子模块）：
+
+- **累计收/发字节数**：MiniRTC 公共 API 只有 bitrate（区间速率）与 RTP 包计数，
+  没有 wire 字节计数器，因此不提供字节总量；需要时用 `kbps × 时长` 或
+  `*_rtp_packets` 近似。最小上游方案：给 `MiniRtcInboundStats`/
+  `MiniRtcOutboundStats` 增加 `uint64_t bytes`（累计、按介质），viewer 侧只加一行
+  映射，不动本协议语义；
+- **ICE candidate-pair / 中继跳数**：公共 API 只暴露会话状态与观测路径
+  （p2p/relay），没有 candidate-pair 内部状态或 relay hops，`connection` 是近似；
+- 控制线程查询依赖 UI 线程 tick：viewer 事件循环卡住超过 1s 时 `stats` 的
+  `render_fps`/uptime 会滞后到下一帧，但不会阻塞控制 socket（UI 操作仍是
+  `blocking_invoke_from_event_loop` 的既有模式）。
+
+纯函数单测：`apps/desktop/tests/viewer_stats_test.cpp`（fps/kbps 窗口与边界、
+观测→快照的 null/0/降级规则、JSON 形态）；控制 socket 契约（旧字段 + 新增字段）
+在 `apps/desktop/tests/viewer_control_code_test.cpp` 的 `stats` 用例。
 
 ### 信令 TLS 校验（内部 PKI）
 
