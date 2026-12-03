@@ -159,7 +159,8 @@ struct RemoteSession {
   bool streaming_ = false;
   bool p2p_mode_ = true;
   bool remember_password_ = false;
-  char remote_password_[7] = "";
+  // 需要容纳 JWT 票据（控制服务签发），6 位口令只是历史形态。
+  char remote_password_[2048] = "";
   ConnectionAuthState connection_auth_;
   // Reused across frames by the decode callback thread when a CPU NV12
   // native frame has to be materialized for a renderer that rejects it.
