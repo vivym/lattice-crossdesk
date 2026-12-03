@@ -920,6 +920,18 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
         props->peer_ = MiniRtcCreatePeerWithVideoCodec(
             &props->params_, dll_log_path_.c_str(), preferred_video_codec_);
 
+        // Internal PKI: every remote session owns a signaling WSS connection, so
+        // apply the deployment CA bundle / expected hostname before MiniRtcInit
+        // below starts it. A rejected configuration fails closed.
+        if (props->peer_ &&
+            config_center_->ApplySignalingTlsOptions(props->peer_) != 0) {
+          LOG_ERROR(
+              "Cannot apply signaling TLS verification to session [{}]; "
+              "refusing to connect",
+              remote_id);
+          MiniRtcDestroyPeer(&props->peer_);
+        }
+
         props->connection_status_.store(MiniRtcConnectionStatus::MiniRtcConnectionConnecting);
         if (!background) show_connection_status_window_ = true;
 

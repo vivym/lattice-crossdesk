@@ -148,6 +148,19 @@ class ConfigCenter {
   std::string GetSignalServerHost() const;
   int GetSignalServerPort() const;
   std::string GetDefaultServerHost() const;
+  // Signaling TLS verification (internal PKI: docs/pki-integration.md §7.1).
+  // An empty CA file keeps the platform trust store. An empty hostname verifies
+  // the host parsed from the dialed signaling address. Insecure skip verify is
+  // lab-only and logs a warning when loaded.
+  std::string GetTlsCaFile() const { return tls_ca_file_; }
+  std::string GetTlsHostname() const { return tls_hostname_; }
+  bool IsTlsInsecureSkipVerify() const { return tls_insecure_skip_verify_; }
+
+  // Applies the configured signaling TLS verification to a peer created by
+  // MiniRtcCreatePeer* that is not initialized yet: MiniRtcSetTlsOptions must
+  // run before MiniRtcInit starts the WSS connection. Returns 0 on success and
+  // the MiniRtcSetTlsOptions error otherwise.
+  int ApplySignalingTlsOptions(MiniRtcPeerPtr* peer) const;
   int GetDefaultSignalServerPort() const;
   bool IsSelfHosted() const;
   bool IsEnableAutostart() const;
@@ -212,6 +225,10 @@ class ConfigCenter {
   std::string signal_server_host_default_ = "api.crossdesk.cn";
   int signal_server_port_ = 0;
   int server_port_default_ = 9099;
+  // Signaling TLS verification from the managed INI/env configuration.
+  std::string tls_ca_file_ = "";
+  std::string tls_hostname_ = "";
+  bool tls_insecure_skip_verify_ = false;
   bool enable_self_hosted_ = false;
   bool enable_autostart_ = false;
   bool enable_daemon_ = false;

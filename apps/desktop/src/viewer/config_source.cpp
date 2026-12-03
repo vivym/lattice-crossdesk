@@ -111,6 +111,12 @@ constexpr EnvSetting kEnvSettings[] = {
     {"CROSSDESK_RESET_DEVICE_CACHE_ON_AUTH_FAILURE",
      "reset_device_cache_on_auth_failure", "reset_device_cache_on_auth_failure",
      EnvType::kBool},
+    // Signaling TLS verification (internal PKI). Optional deployment knobs:
+    // CA bundle path, expected hostname, and the lab-only verification switch.
+    {"CROSSDESK_TLS_CA_FILE", "tls_ca_file", "tls_ca_file", EnvType::kText},
+    {"CROSSDESK_TLS_HOSTNAME", "tls_hostname", "tls_hostname", EnvType::kText},
+    {"CROSSDESK_TLS_INSECURE_SKIP_VERIFY", "tls_insecure_skip_verify",
+     "tls_insecure_skip_verify", EnvType::kBool},
 };
 
 bool AnyOverridePresent() {

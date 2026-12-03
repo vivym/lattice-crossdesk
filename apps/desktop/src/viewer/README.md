@@ -92,9 +92,11 @@ lattice-pop-v1
 
   > 依赖：MiniRTC 的 `MiniRtcSetJoinExtraFields`（fork `vivym/lattice-minirtc`
   > 分支 `lattice/join-extra`，commit `72be858` / tag `lattice-eb20825+1`）。
-  > 子模块指针已 pin 在 `72be858`（`ce755baa`），但 `.gitmodules` 的 URL 仍指
-  > 上游 `vivym/lattice-minirtc`：拉取子模块时需要把 URL 换成 fork（本分支不
-  > 改 `.gitmodules`、不改子模块；集成方按 build-verify 的取源方式处理）。
+  > 子模块指针现为 `lattice/client-tls` 分支的 `bd4bdaf`（基线 `72be858`，含
+  > 本分支新增的 `MiniRtcSetTlsOptions`，见下节"信令 TLS 校验"），但
+  > `.gitmodules` 的 URL 仍指上游 `vivym/lattice-minirtc`：拉取子模块时需要把
+  > URL 换成 fork（本分支不改 `.gitmodules`；集成方按 build-verify 的取源方式
+  > 处理，本地 fork 路径 `/home/marslab/projs/lattice-forks/minirtc`）。
   >
   > 该 API 把 JSON object（≤8 KiB；`type`/`user_id`/`transmission_id`/
   > `request_id` 属于协议保留键，传入返回 -3）合并进下一次
@@ -104,6 +106,81 @@ lattice-pop-v1
   > 字节）。返回非 0 时 viewer 记录日志；`-1`（signaling 不可用）由 `connect`
   > 在预算内短退避重试，重试用尽后返回 `code=NOT_READY`——不降级为口令
   > join，也不把票据塞回 password。
+
+### 信令 TLS 校验（内部 PKI）
+
+信令 WSS 连接由 MiniRTC 建立（viewer 每个远端会话一条、host 主 peer 一条），
+证书链校验此前只在 Android 上带主机名校验，桌面平台"只校链不校 hostname"
+（`docs/field-e2e.md` §8.4）。本分支给 MiniRTC 增加
+`MiniRtcSetTlsOptions(peer, ca_file, server_name, insecure_skip_verify)`，由本仓
+在 `MiniRtcInit` 之前调用（此时 WSS 尚未发起），viewer/host/controller 三条路径
+共用同一套配置：
+
+| 配置项 | INI 键（`[Settings]`） | 默认 | 作用 |
+|---|---|---|---|
+| `CROSSDESK_TLS_CA_FILE` | `tls_ca_file` | 空（仅平台信任库） | PEM CA bundle，可含多个证书；**追加**在平台信任库之上用于信令 WSS 校验 |
+| `CROSSDESK_TLS_HOSTNAME` | `tls_hostname` | 空（用拨号地址里的 host） | 服务端证书必须匹配的 hostname/IP（DNS SAN / IP SAN） |
+| `CROSSDESK_TLS_INSECURE_SKIP_VERIFY` | `tls_insecure_skip_verify` | `false` | 仅实验环境：关闭链+hostname 校验（启动 WARN，`MiniRtcSignalTlsCertError` 状态不再出现） |
+
+环境变量遵循 `config_source` 既有白名单机制：`CROSSDESK_<KEY>` > agent.env 风格
+的无前缀别名 `KEY` > INI（托管主机只读、只在内存生效）。三个键都参与
+`ManagedConfigRequested()`，即只要用 env 下发 TLS 配置就进入托管配置模式
+（与 `CROSSDESK_SIGNAL_SERVER_HOST` 一致，不再读写本地 `config.ini`）。
+
+行为：
+
+- 平台信任库（Linux 系统 CA bundle / Windows Root 库 / macOS 锚点）先加载，
+  再把 `tls_ca_file` 的证书追加进同一个 `X509_STORE`；自定义 CA 文件不存在或
+  不含可用 PEM 证书时 **fail closed**：该 peer 的信令连接报
+  `MiniRtcSignalTlsCertError`，不会静默回退到平台信任库。
+- `SSL_CTX_set_verify(PEER)` + 自定义 verify callback；链校验通过后对叶子证书做
+  `X509_check_host` / `X509_check_ip_asc`（等价 `SSL_set1_host`），通配符只匹配
+  整个最左 label，IP 地址按 IP SAN 匹配。
+- SNI 仍由 WebSocket++ 按**拨号 host** 发送。经 Ziti/端口转发等场景把
+  `signal_server_host` 写成 `127.0.0.1` 时，用 `CROSSDESK_TLS_HOSTNAME` 指定证书
+  里的 FQDN（例如 `signal.lattice.internal`）；服务端为单证书时 SNI 与校验名
+  不同不影响握手。
+- 失败日志可操作：证书链问题提示"安装内部根 CA 或指向 TLS CA bundle"；
+  hostname 不匹配打印期望 hostname 与证书实际 DNS/IP SAN，并提示重签证书或
+  显式配置 `CROSSDESK_TLS_HOSTNAME`。
+- 不改变 PoP/票据流程：TLS 配置只作用于 WSS 传输层，`join_transmission` 的
+  `ticket`/`cnf_sig`/`cnf_ts` 与设备登录流程不变。
+
+示例（内部 PKI）：
+
+```ini
+[Settings]
+enable_self_hosted = true
+signal_server_host = signal.lattice.internal
+signal_server_port = 19099
+tls_ca_file = /etc/lattice/pki/root-ca.crt
+```
+
+```bash
+# host（systemd EnvironmentFile / agent.env 均可）
+CROSSDESK_TLS_CA_FILE=/etc/lattice/pki/root-ca.crt \
+CROSSDESK_SIGNAL_SERVER_HOST=signal.lattice.internal \
+CROSSDESK_SIGNAL_SERVER_PORT=19099 \
+  crossdesk --no-ui
+
+# 经隧道/端口转发的 viewer：拨号 127.0.0.1，但按证书 FQDN 校验
+CROSSDESK_TLS_CA_FILE=/etc/lattice/pki/root-ca.crt \
+CROSSDESK_TLS_HOSTNAME=signal.lattice.internal \
+  crossdesk --viewer --control-socket /run/user/1000/crossdesk/viewer.sock
+
+# 仅实验环境（会打印 WARN，且不再出现 TLS 证书错误状态）
+CROSSDESK_TLS_INSECURE_SKIP_VERIFY=true ...
+```
+
+> 依赖：MiniRTC 的 `MiniRtcSetTlsOptions`（fork `vivym/lattice-minirtc` 分支
+> `lattice/client-tls`，基线 `72be858`）。子模块指针已 bump 到该 commit；
+> `.gitmodules` URL 不变。`MiniRtcSetTlsOptions` 必须在 `MiniRtcCreatePeer*`
+> 之后、`MiniRtcInit` 之前调用（`MiniRtcInit` 内即发起 WSS 连接），重复调用以
+> 最后一次为准，`MiniRtcInit` 之后调用返回 -1。
+>
+> 残留：证书轮换需重启进程（无热加载）；IP 直连/局域网传输（LAN）不使用该
+> 配置；移动端（Android/iOS/HarmonyOS）本分支未接入新的 CA 注入，仍沿用平台
+> 信任库 + 各自的校验路径。
 
 ### signaling ready 等待与 `connect` 内重试（M2，修复现场 e2e §8.1）
 
