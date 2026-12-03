@@ -217,6 +217,30 @@ function setup_targets()
                 "apps/desktop/src/viewer/config_source.cpp",
                 "apps/desktop/src/viewer/device_id_file.cpp",
                 "apps/desktop/src/viewer/control_config.cpp")
+
+        -- M2 viewer connect-ready: the signaling-ready wait, the short-backoff
+        -- join retry and the NOT_READY/TICKET_INVALID error codes. Pure logic,
+        -- no Slint/MiniRTC dependency, deterministic fake clock.
+        target("connect_ready_test")
+            set_kind("binary")
+            set_default(false)
+            add_includedirs("apps/desktop/src")
+            add_files("apps/desktop/tests/connect_ready_test.cpp",
+                "apps/desktop/src/viewer/connect_ready.cpp")
+
+        -- Drives the real ControlServer over a Unix socket: a failed `connect`
+        -- reply carries the optional `code` field, while id/ok/error and every
+        -- pre-existing reply stay compatible with older shells (proto 1).
+        target("viewer_control_code_test")
+            set_kind("binary")
+            set_default(false)
+            add_packages("nlohmann_json", "openssl3")
+            add_includedirs("apps/desktop/src")
+            add_syslinks("pthread")
+            add_files("apps/desktop/tests/viewer_control_code_test.cpp",
+                "apps/desktop/src/viewer/connect_ready.cpp",
+                "apps/desktop/src/viewer/control_server.cpp",
+                "apps/desktop/src/viewer/pop_key.cpp")
     end
 
     target("connection_status_protocol_test")

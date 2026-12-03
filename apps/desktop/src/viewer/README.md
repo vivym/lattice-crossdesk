@@ -10,6 +10,7 @@
 | `session_controller.h` | 抽象接口（connect / set_stream / set_policy / set_title / stats / disconnect / quit） |
 | `control_server.h/.cpp` | Unix socket 服务端：`chmod 0600`、单客户端、逐行 JSON |
 | `hook_session_controller.h/.cpp` | 用 `ViewerHooks` 注入实现，把调用切到 UI 线程 |
+| `connect_ready.h/.cpp` | connect 前等待 signaling ready 的超时/轮询/短退避重试纯逻辑（无 Slint 依赖，可单测） |
 | `pop_key.h/.cpp` | 会话 Ed25519 密钥（OpenSSL EVP，仅内存）、canonical 原文、票据声明解析与签名 |
 | `ui_thread.h` | `slint::blocking_invoke_from_event_loop` 封装 |
 | `control_config.h/.cpp` | `--viewer` / `--no-ui` 等全局运行标志 |
@@ -26,9 +27,13 @@ stats / disconnect / quit），并在 `Tick()` 里推送 `state` 事件；`--vie
 ## 协议
 
 请求：`{"id":N,"cmd":"<cmd>","params":{...}}`；响应：`{"id":N,"ok":true,...}` 或
-`{"id":N,"ok":false,"error":"..."}`；
+`{"id":N,"ok":false,"error":"...","code":"<可选>"}`；
 事件：`{"event":"state","state":"connecting|connected|disconnected|error","reason":"..."}`，
 `{"event":"stats","fps":..,"kbps":..}`。
+
+`code` 是 **新增的可选字段**（proto 仍为 1）：只有 viewer 能给出机器可读分类时才出现，
+`id`/`ok`/`error` 的含义与之前完全一致。旧壳（只读 `ok`/`error`）会忽略未知字段，行为
+不变；新壳可以用 `code=NOT_READY` 区分“暂时没就绪”（换新票重试）和终态错误。
 
 票据只走 socket，不进 argv（`ps` 可见）。
 
@@ -51,6 +56,8 @@ viewer 启动时就生成该密钥：OpenSSL `EVP_PKEY_Q_keygen("ED25519")`，�
     "params":{"service":"456064246","ticket":"<JWT>",
               "display":0,"fps":0,"codec":""}}
 ← {"id":2,"ok":true}
+← {"id":2,"ok":false,"error":"signaling not ready after 10000 ms: connect failed: -1",
+   "code":"NOT_READY"}
 ```
 
 - `ticket` 是控制面针对本次会话签发的票据；`password` 不再承载票据，远端
@@ -85,24 +92,69 @@ lattice-pop-v1
 
   > 依赖：MiniRTC 的 `MiniRtcSetJoinExtraFields`（fork `vivym/lattice-minirtc`
   > 分支 `lattice/join-extra`，commit `72be858` / tag `lattice-eb20825+1`）。
-  > 当前 worktree 的子模块仍 pin 在 `eb20825`，缺该声明，因此本 worktree 无法
-  > 单独编译；合并时由集成方更新子模块指针与 fork URL（本分支不改
-  > `.gitmodules`、不改子模块）。
+  > 子模块指针已 pin 在 `72be858`（`ce755baa`），但 `.gitmodules` 的 URL 仍指
+  > 上游 `vivym/lattice-minirtc`：拉取子模块时需要把 URL 换成 fork（本分支不
+  > 改 `.gitmodules`、不改子模块；集成方按 build-verify 的取源方式处理）。
   >
   > 该 API 把 JSON object（≤8 KiB；`type`/`user_id`/`transmission_id`/
   > `request_id` 属于协议保留键，传入返回 -3）合并进下一次
   > `join_transmission` 顶层，构造请求后清空；返回 0 成功，-1 peer/参数非法，
   > -2 JSON 为空/超长/非法/非 object。viewer 在调用前按 8000 字节预检票据
   > （票据 + `cnf_sig` + `cnf_ts` 的 JSON 外壳要放得下；当前控制面票据约 650
-  > 字节）。返回非 0 时 viewer 记录日志并让 `connect` 失败——不降级为口令
+  > 字节）。返回非 0 时 viewer 记录日志；`-1`（signaling 不可用）由 `connect`
+  > 在预算内短退避重试，重试用尽后返回 `code=NOT_READY`——不降级为口令
   > join，也不把票据塞回 password。
+
+### signaling ready 等待与 `connect` 内重试（M2，修复现场 e2e §8.1）
+
+现场问题：全新 viewer 的 signaling 首登（设备 Ed25519 挑战 + 服务端建库）比控制
+socket 慢。壳在 `hello` 后立刻发 `connect`，此时 MiniRTC 信令还不可用，
+`MiniRtcJoinConnection` 返回 -1，壳只能等超时后换票重试一次（15–50s 的体感代价）。
+
+现在 `connect` 的行为：
+
+1. **等待 signaling ready**：`GuiApplication::StartViewerControl()` 的 connect 钩子
+   轮询 `PeerEventHandler::OnSignalStatus` 置位的 `signal_connected_`
+   （`MiniRtcSignalStatus::MiniRtcSignalConnected`），最多
+   `CROSSDESK_CONNECT_READY_TIMEOUT_MS`（默认 **10000 ms**；`0` 表示不等待，
+   直接一次性判断）。环境变量在每次 `connect` 时读取，负值/非法值回退默认，
+   上限 120000 ms。
+2. **同一 connect 内短退避重试**：每次 join 用当前 `cnf_ts` 重新签名（保证留在
+   服务端 ±60s 窗口内），`MiniRtcJoinConnection` 本地提交失败（`-1`：请求尚未
+   发出）时每 **200 ms** 重试一次，重试与等待共用同一个总预算；一旦提交成功
+   （`0`）立即返回，后续交给壳的状态机（同一 `jti` 不会重复提交）。
+3. **超时/失败返回结构化错误**：`{"ok":false,"error":"...","code":"NOT_READY"}`。
+   `code` 是新增可选字段，proto 仍为 1；旧壳忽略它，仍按 `ok/error` 处理。
+4. **不阻塞 UI 线程**：等待、轮询、退避都在控制线程（ControlServer 的接收线程）
+   上进行；只有真正提交 join 的那一次经 `OnUiThread`
+   （`slint::blocking_invoke_from_event_loop`）切到 UI 线程，所以首登慢时窗口、
+   tick、state 事件都照常运行。viewer 退出时置位 `viewer_control_stopping_`
+   让等待立刻返回，避免拖住 `ControlServer::Stop()` 的线程 join。
+
+错误码（`viewer/connect_ready.h`）：
+
+| `code` | 语义 | 壳的建议动作 |
+|---|---|---|
+| `NOT_READY` | signaling 在预算内未就绪，或 join 本地提交失败后重试用尽 | 换一张新票（`jti` 单次使用）短退避重试；属于暂时性 |
+| `TICKET_INVALID` | 票据无法解析、`machine` 与 `service` 不符等 | 终态，换票/重试无意义，快速失败 |
+| 无 `code` | 其他错误或旧 viewer | 保持原有行为 |
+
+参数：默认总预算 10s，`CROSSDESK_CONNECT_READY_TIMEOUT_MS` 可覆盖（毫秒）；
+重试间隔 200ms、轮询粒度 25ms 为编译期常量
+（`kConnectReadyRetryIntervalMs` / `kConnectReadyPollIntervalMs`）。壳的
+per-attempt 超时默认 20s，预算设得比它大没有意义。
+
+纯逻辑在 `viewer/connect_ready.*`（`RunConnectWithRetry` / `WaitForConnectReady`），
+不依赖 Slint/MiniRTC，单测见 `apps/desktop/tests/connect_ready_test.cpp` 与
+`apps/desktop/tests/viewer_control_code_test.cpp`。
 
 ### 票据生命周期与重试
 
 - 一张票对应一次会话：`jti` 单次使用，重连必须由壳重新取票并重新 `connect`；
 - viewer 不提供口令回退：`connect` 只接受带 `ticket` 的请求；
-- 失败时控制面返回 `ok:false` 与原因（票据解析/machine 不匹配等），
-  join 失败通过 state 事件上报；重试由壳换新票后再次 `connect`。
+- `connect` 内部的短退避重试只用同一张票重发**尚未提交成功**的 join（本地 -1），
+  不会重放已提交的 `jti`；提交成功后由 state 事件上报结果；
+- 终态失败（`TICKET_INVALID` 等）立即返回 `ok:false`，由壳决定是否换票重试。
 
 ## 托管主机配置与设备 ID（M1）
 

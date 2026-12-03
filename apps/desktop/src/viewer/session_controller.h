@@ -44,7 +44,11 @@ class SessionController {
   // 由 ControlServer::Start 注入；实现方用它推送 state/stats 事件。
   virtual void SetEventSink(EventSink sink) = 0;
 
-  virtual bool Connect(const ConnectRequest& req, std::string* error) = 0;
+  // code 写出可选的机器可读错误码（控制 socket 响应里新增的 `code` 字段，
+  // 见 viewer/connect_ready.h）；实现方没有分类时留空，响应就不带该字段，
+  // 旧壳（只读 ok/error）行为不变。
+  virtual bool Connect(const ConnectRequest& req, std::string* error,
+                       std::string* code) = 0;
   virtual bool SetStream(int fps, int max_kbps, std::string* error) = 0;
   virtual bool SetTitle(const std::string& title, std::string* error) = 0;
   virtual bool SetPolicy(const TransferPolicy& policy, std::string* error) = 0;
