@@ -25,8 +25,15 @@ class DeviceLogin {
   bool UsedPassword() const { return used_password_; }
 
   bool IdentityRejected() const { return recovery_ == Recovery::Rejected; }
+  // Request one registration with an empty device id (the server assigns a new
+  // identity). Both the first server-side rejection and the state left behind
+  // by a failed automatic re-registration may start it, so a user-triggered
+  // registration still works after the bounded automatic retry gave up.
   bool RequestRegistration() {
     auto expected = Recovery::Rejected;
+    if (recovery_.compare_exchange_strong(expected, Recovery::RegisterOnce))
+      return true;
+    expected = Recovery::Idle;
     return recovery_.compare_exchange_strong(expected, Recovery::RegisterOnce);
   }
   void CancelRegistration() {

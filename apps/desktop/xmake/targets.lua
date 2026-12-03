@@ -228,6 +228,36 @@ function setup_targets()
             add_files("apps/desktop/tests/connect_ready_test.cpp",
                 "apps/desktop/src/viewer/connect_ready.cpp")
 
+        -- M2 leftover 4: recovery from a stale cached device identity after the
+        -- signaling server's device database was rebuilt. Pure logic (no
+        -- Slint/MiniRTC): switch + retry-once policy, backup naming and the
+        -- actual move/clear of the credential-cache generations.
+        target("device_cache_reset_test")
+            set_kind("binary")
+            set_default(false)
+            add_includedirs("apps/desktop/src", "apps/desktop/src/gui")
+            add_files("apps/desktop/tests/device_cache_reset_test.cpp",
+                "apps/desktop/src/gui/runtime/device_cache_reset.cpp")
+
+        -- Fake signaling exchange for the bounded stale-identity recovery:
+        -- AUTHENTICATION_FAILED -> cached identity rejected -> one empty-id
+        -- re-registration, plus the manual re-registration path after the
+        -- automatic retry gave up. Drives the real DeviceLogin adapter with a
+        -- real Ed25519 device identity in a throw-away directory.
+        target("device_login_recovery_test")
+            set_kind("binary")
+            set_default(false)
+            set_languages("c++20")
+            add_packages("nlohmann_json", "openssl3")
+            add_includedirs("apps/desktop/src", "apps/desktop/src/gui",
+                "apps/desktop/src/common", "deps/submodules/minirtc/src/api")
+            add_syslinks("pthread")
+            add_files("apps/desktop/tests/device_login_recovery_test.cpp",
+                "apps/desktop/src/gui/runtime/device_login.cpp",
+                "apps/desktop/src/gui/runtime/trusted_devices.cpp",
+                "apps/desktop/src/gui/runtime/device_identity_store.cpp",
+                "apps/desktop/src/common/private_file.cpp")
+
         -- Drives the real ControlServer over a Unix socket: a failed `connect`
         -- reply carries the optional `code` field, while id/ok/error and every
         -- pre-existing reply stay compatible with older shells (proto 1).

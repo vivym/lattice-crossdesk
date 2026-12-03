@@ -14,9 +14,11 @@
 #include "rd_log.h"
 #include "rendering/video_frame_diagnostics.h"
 #include "screen_lock.h"
+#include "runtime/device_cache_reset.h"
 #include "runtime/device_presence_request.h"
 #include "runtime/gui_runtime.h"
 #include "runtime/stream_policy.h"
+#include "viewer/device_id_file.h"
 #ifdef _WIN32
 #include "service_host.h"
 #endif
@@ -27,6 +29,15 @@ namespace {
 constexpr auto kPresenceProbeTimeout = std::chrono::seconds(5);
 constexpr auto kPresenceRefreshInterval = std::chrono::seconds(30);
 constexpr auto kPresenceRetryInterval = std::chrono::seconds(1);
+
+// Log only the device-id half of a cached identity; the password half is a
+// credential and must never reach the log.
+std::string DeviceIdForLog(const char* identity) {
+  if (identity == nullptr || identity[0] == '\0') return {};
+  const std::string value(identity);
+  const auto at = value.find('@');
+  return at == std::string::npos ? value : value.substr(0, at);
+}
 }  // namespace
 
 bool GuiRuntime::HasActiveSession() {
@@ -318,7 +329,8 @@ bool GuiRuntime::CanRegisterDevice() {
   if (managed_host_frontend_)
     return local_host_status_.values.value("identity_rejected", false);
 #endif
-  return peer_events_ && peer_events_->Login().IdentityRejected();
+  return device_manual_reset_required_ ||
+         (peer_events_ && peer_events_->Login().IdentityRejected());
 }
 
 int GuiRuntime::ForceSignalReconnect(bool register_device) {
@@ -353,6 +365,108 @@ int GuiRuntime::ForceSignalReconnect(bool register_device) {
   const int result = PeerReconnectSignal(peer_);
   if (register_device && result != 0) peer_events_->Login().CancelRegistration();
   return result;
+}
+
+void GuiRuntime::HandleDeviceIdentityRecovery() {
+  // The single automatic retry logged in: the episode is over and a later
+  // server device-database rebuild may use its own attempt.
+  if (device_registration_succeeded_pending_.exchange(false)) {
+    device_reset_in_flight_ = false;
+    device_manual_reset_required_ = false;
+    // A retry that failed transiently and then succeeded in the same episode
+    // must not be reported as a terminal failure on the next tick.
+    device_retry_failed_pending_.store(false);
+    device_identity_rejected_pending_.store(false);
+    device_reset_budget_.Rearm();
+    LOG_INFO(
+        "Registered a new device identity after the credential cache reset: "
+        "id={}",
+        client_id_);
+    if (viewer::DeviceIdExportEnabled()) {
+      std::string error;
+      if (viewer::PublishDeviceId(client_id_, &error)) {
+        LOG_INFO("Published the new CrossDesk device id {} to {}", client_id_,
+                 viewer::DeviceIdFilePath());
+      } else if (!error.empty()) {
+        LOG_WARN("Cannot publish the new CrossDesk device id: {}", error);
+      }
+    }
+    return;
+  }
+
+  // The retry did not authenticate either. Stop here: retrying again would
+  // loop against a persistent server-side state, so ask for a manual reset.
+  if (device_retry_failed_pending_.exchange(false)) {
+    device_reset_in_flight_ = false;
+    device_manual_reset_required_ = true;
+    LOG_ERROR(
+        "Signaling login failed after the automatic device cache reset; "
+        "giving up on the automatic retry. If the server device database was "
+        "rebuilt, remove the backed-up {}/*.invalid-* caches and register a "
+        "new device id from the client.",
+        cache_path_);
+    return;
+  }
+
+  if (!device_identity_rejected_pending_.exchange(false)) return;
+
+  const bool self_hosted = config_center_->IsSelfHosted();
+  const bool enabled = config_center_->IsResetDeviceCacheOnAuthFailure();
+  if (!device_cache_reset::ShouldAutoReset(
+          enabled, self_hosted, true, device_reset_budget_.consumed())) {
+    if (self_hosted) device_manual_reset_required_ = true;
+    LOG_WARN(
+        "Signaling server rejected the cached device identity (id={}); "
+        "automatic cache reset skipped: {}. If the server device database was "
+        "rebuilt, reset the credential cache and register a new device id "
+        "manually.",
+        DeviceIdForLog(self_hosted ? self_hosted_id_
+                                   : client_id_with_password_),
+        !enabled ? "switch disabled by configuration"
+                 : !self_hosted ? "public server identity recovery is manual"
+                                : "the single retry was already used");
+    return;
+  }
+
+  device_reset_budget_.Take();
+  const std::string rejected_id = DeviceIdForLog(self_hosted_id_);
+  LOG_WARN(
+      "Signaling server rejected the cached device identity (id={}); backing "
+      "up and clearing the credential cache, then re-registering once",
+      rejected_id);
+  std::vector<std::string> warnings;
+  if (!settings_.ResetCachedDeviceCredentials(self_hosted, &warnings)) {
+    LOG_ERROR(
+        "Could not fully clear the cached device identity; the single "
+        "re-registration is still attempted");
+  }
+  for (const auto& warning : warnings) {
+    LOG_WARN("Device cache reset: {}", warning);
+  }
+  {
+    // An interrupted password change for this server cannot be replayed after
+    // its credential cache was cleared; drop the recovery state so the single
+    // re-registration is not blocked by it.
+    std::lock_guard lock(password_change_mutex_);
+    if (credential_recovery_in_progress_) {
+      LOG_WARN(
+          "Dropping the interrupted password change: its credential cache was "
+          "cleared with the rejected device identity");
+    }
+    credential_recovery_in_progress_ = false;
+    credential_recovery_attempt_pending_ = false;
+    credential_recovery_action_ = CredentialRecoveryAction::Idle;
+  }
+  device_reset_in_flight_ = true;
+  if (ForceSignalReconnect(true) != 0) {
+    device_reset_in_flight_ = false;
+    device_manual_reset_required_ = true;
+    LOG_ERROR(
+        "Cannot restart signaling to register a new device id after clearing "
+        "the device cache; register a new device id from the client");
+    return;
+  }
+  LOG_INFO("Re-registering the device with a new id after the cache reset");
 }
 
 void GuiRuntime::CloseRemoteSession(std::shared_ptr<RemoteSession> props) {

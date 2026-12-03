@@ -156,6 +156,13 @@ class ConfigCenter {
   bool IsPrivacyLocalUnlockAllowed() const;
   bool IsPrivacyBlackScreen() const { return privacy_black_screen_.load(); }
   bool IsLockOnDisconnect() const;
+  // Recover from a stale cached device identity after the signaling server
+  // rejected it (its device database was rebuilt). Default true; the env
+  // override CROSSDESK_RESET_DEVICE_CACHE_ON_AUTH_FAILURE wins over the INI
+  // key reset_device_cache_on_auth_failure for managed hosts.
+  bool IsResetDeviceCacheOnAuthFailure() const {
+    return reset_device_cache_on_auth_failure_.load();
+  }
   bool IsTrustedDevicesOnly() const;
   bool IsSaveRemotePreviews() const;
   bool IsPauseVideoWhenMinimized() const;
@@ -215,6 +222,7 @@ class ConfigCenter {
   std::atomic<bool> auto_virtual_display_{true};
 #endif
   std::atomic<bool> lock_on_disconnect_{false};
+  std::atomic<bool> reset_device_cache_on_auth_failure_{true};
   std::atomic<bool> trusted_devices_only_{false};
   std::atomic<bool> save_remote_previews_{true};
   std::atomic<bool> pause_video_when_minimized_{true};

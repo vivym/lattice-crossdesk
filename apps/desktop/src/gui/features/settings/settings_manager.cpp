@@ -32,6 +32,7 @@
 #include "signal_server_settings.h"
 #include "network/lan/lan_identity.h"
 #include "rd_log.h"
+#include "runtime/device_cache_reset.h"
 #include "runtime/gui_runtime.h"
 
 namespace crossdesk {
@@ -662,6 +663,80 @@ void SettingsManager::PersistSelfHostedIdentity(const char *client_id) {
   if (SaveLocked() != 0) {
     LOG_ERROR("Failed to persist self-hosted identity atomically");
   }
+}
+
+bool SettingsManager::ResetCachedDeviceCredentials(
+    bool rejected_self_hosted, std::vector<std::string> *warnings) {
+  std::vector<std::string> details;
+  bool persisted = false;
+  {
+    std::lock_guard<std::mutex> lock(cache_mutex_);
+
+    // Move every credential-cache generation out of the live path first so a
+    // crash between here and re-registration cannot reuse the stale identity.
+    const auto timestamp = device_cache_reset::BackupTimestamp();
+    const auto backup =
+        device_cache_reset::BackUpAndRemove(owner_.cache_path_, timestamp);
+    details = backup.warnings;
+    for (const auto &entry : backup.backed_up) {
+      LOG_INFO("Backed up rejected device credential cache {} -> {}",
+               entry.original.filename().string(),
+               entry.backup.filename().string());
+    }
+
+    // Keep the local preview cipher: it encrypts saved thumbnails and is not a
+    // server credential. Dropping it would silently make the history unreadable.
+    unsigned char key[sizeof(owner_.aes128_key_)]{};
+    unsigned char iv[sizeof(owner_.aes128_iv_)]{};
+    std::memcpy(key, owner_.aes128_key_, sizeof(key));
+    std::memcpy(iv, owner_.aes128_iv_, sizeof(iv));
+    const CacheV3 previous = cache_v3_;
+
+    if (rejected_self_hosted) {
+      std::memset(owner_.self_hosted_id_, 0, sizeof(owner_.self_hosted_id_));
+      std::memset(owner_.self_hosted_user_id_, 0,
+                  sizeof(owner_.self_hosted_user_id_));
+    } else {
+      std::memset(owner_.client_id_with_password_, 0,
+                  sizeof(owner_.client_id_with_password_));
+    }
+    // client_id_ stays: signaling status callbacks are matched against it
+    // until the re-registration reports the new id.
+    std::memset(owner_.password_saved_, 0, sizeof(owner_.password_saved_));
+    std::memset(owner_.connection_login_identity_, 0,
+                sizeof(owner_.connection_login_identity_));
+
+    cache_v1_ = {};
+    cache_v2_ = {};
+    cache_v3_ = {};
+    std::memcpy(cache_v2_.key, key, sizeof(key));
+    std::memcpy(cache_v2_.iv, iv, sizeof(iv));
+    std::memcpy(owner_.aes128_key_, key, sizeof(key));
+    std::memcpy(owner_.aes128_iv_, iv, sizeof(iv));
+
+    // Keep an unresolved password change of the other server; a pending change
+    // for the rejected device database is stale and must not be replayed.
+    if (previous.pending_identity[0] != '\0' &&
+        previous.pending_self_hosted != rejected_self_hosted) {
+      cache_v3_.pending_self_hosted = previous.pending_self_hosted;
+      cache_v3_.pending_server_port = previous.pending_server_port;
+      std::memcpy(cache_v3_.pending_identity, previous.pending_identity,
+                  sizeof(cache_v3_.pending_identity));
+      std::memcpy(cache_v3_.pending_server_host, previous.pending_server_host,
+                  sizeof(cache_v3_.pending_server_host));
+      std::memcpy(cache_v3_.pending_request_id, previous.pending_request_id,
+                  sizeof(cache_v3_.pending_request_id));
+    }
+
+    // Writing the sanitized generations replaces whatever could not be moved
+    // with an identity-free cache.
+    persisted = SaveLocked() == 0;
+    if (!persisted) {
+      LOG_ERROR("Failed to persist the cleared device credential cache");
+    }
+  }
+  if (warnings != nullptr) *warnings = std::move(details);
+  return persisted;
 }
 
 std::filesystem::path SettingsManager::ConfiguredHistoryDirectory() const {

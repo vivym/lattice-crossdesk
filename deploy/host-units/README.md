@@ -30,6 +30,7 @@ lattice-agent         enroll / bootstrap（写 /run/lattice/agent.env）/ 心跳
 | `enable_self_hosted` | `CROSSDESK_SELF_HOSTED` | `enable_self_hosted` | `true`/`false` |
 | `signal_server_host` | `CROSSDESK_SIGNAL_SERVER_HOST` | `signal_server_host` | 主机名 |
 | `signal_server_port` | `CROSSDESK_SIGNAL_SERVER_PORT` | `signal_server_port` | `1`..`65535` |
+| `reset_device_cache_on_auth_failure` | `CROSSDESK_RESET_DEVICE_CACHE_ON_AUTH_FAILURE` | `reset_device_cache_on_auth_failure` | `true`/`false`（默认 `true`） |
 
   `enable_turn` 与 `turn_mode` 互相补全（`turn_mode` 优先），保证旧的布尔开关和新的
   模式枚举不会打架。非法值只记日志并忽略，不影响启动。
@@ -52,6 +53,33 @@ transmission id），host 调用 `viewer::PublishDeviceId()`：
 （`DESK_DEVICE_FILE`）。M1 假设：agent 启动时读取该文件上报一次；若 host 在 agent
 之后才写出 ID，需要 agent 侧「文件变化重报」或部署在 host 就绪后重启 agent，见主仓
 `deploy/host-units/README.md` 的后续项。
+
+## 服务端设备库重建后的缓存失效（M2 遗留 4）
+
+现场 e2e（`docs/field-e2e.md` §8.2）：自建信令服务的设备库是持久的，重建/换库/灾备
+后，客户端 `secure_cache_v*.enc` 里的旧设备 ID 会被 `LoginWithKey` 直接拒绝
+（`error_code=AUTHENTICATION_FAILED`），host 一直登录失败、无法重新注册。
+
+现在的自动恢复路径（默认开启，`CROSSDESK_RESET_DEVICE_CACHE_ON_AUTH_FAILURE=false`
+可关闭）：
+
+1. 信令登录收到服务端终态 `AUTHENTICATION_FAILED`（且发送的是缓存身份），或服务端
+   要求密码而本地缓存身份没有密码（同一终态，无法继续认证）→ `DeviceLogin` 置
+   `IdentityRejected`，`MiniRtcSignalFailed` 回调只记录事件；UI tick 判定开关、
+   是否自建信令服务（公有云设备库持久，不自动重置）；
+2. 备份并清除凭据缓存：`secure_cache_v3.enc` / `secure_cache_v2.enc` /
+   `secure_cache.enc` 逐个改名为 `<name>.invalid-<UTC>`（权限 `0600`，重名追加
+   `-1`/`-2`）；写回一份不含设备身份的缓存，保留本地缩略图加密 key/iv 和另一个
+   服务器（公有云/自建）的身份，避免顺带丢历史预览或另一侧的设备 ID；
+3. 以空设备 ID 重连注册一次（服务端分配新 device id），成功后
+   `PersistSelfHostedIdentity` 写回新身份，`OnSignalStatus::Connected` 调
+   `PublishDeviceId` 把新 ID 原子写到 `/run/crossdesk/device-id`；
+4. **同一失败 episode 只重试一次**：重连仍失败则停止自动恢复，日志给出
+   `ERROR` 与手动重置提示，界面/状态保留“注册新设备 ID”入口（等价旧的手动流程）。
+
+日志关键字（不含密钥，只打印 ID 部分）：`rejected the cached device identity`、
+`Backed up rejected device credential cache`、`Re-registering the device`、
+`Registered a new device identity`、`giving up on the automatic retry`。
 
 ## 已知限制
 
