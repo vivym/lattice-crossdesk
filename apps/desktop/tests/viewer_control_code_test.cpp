@@ -48,8 +48,12 @@ class FakeController final : public crossdesk::viewer::SessionController {
   // zero values plus null for every additive field.
   bool default_stats = false;
 
+  // Last connect request seen by the controller (additive field pass-through).
+  crossdesk::viewer::ConnectRequest last_request;
+
   bool Connect(const crossdesk::viewer::ConnectRequest& req,
                std::string* error, std::string* code) override {
+    last_request = req;
     if (req.ticket == "not-ready") {
       if (error) *error = "signaling not ready";
       if (code) *code = crossdesk::viewer::kConnectCodeNotReady;
@@ -382,6 +386,58 @@ int main() {
   Check(response.value("connection", "") == "closed",
         "empty stats: connection closed");
   controller.default_stats = false;
+
+  // 11) Additive bridge-ticket response fields: old shells omit them (all
+  //    empty, exactly the legacy request); new shells can pass the control
+  //    plane response through, and the viewer hands them to the controller
+  //    verbatim for local consistency checks + diagnostics (proto stays 1).
+  Check(SendCommand(socket_path, ConnectRequest(13, "ok"), &response),
+        "send connect without bridge response fields");
+  Check(controller.last_request.bridge_response.empty(),
+        "legacy connect: no bridge response fields");
+  const nlohmann::json bridge_connect = {
+      {"id", 14},
+      {"cmd", "connect"},
+      {"params",
+       {{"service", "brg-Q6FU0K7znAnQlKfrZZR2ag"},
+        {"ticket", "ok"},
+        {"target_machine", "456064246"},
+        {"bridge_sid", "bs-7f3a1c2e-0d4b-4c6a-9e8f-2a5b7c9d1e3f"},
+        {"bridge_host", "bh-3e9c1a72b4f08d51"},
+        {"worker_id", "w-1a2b3c4d"},
+        {"transport", "bridge"},
+        {"machine", "brg-Q6FU0K7znAnQlKfrZZR2ag"}}}};
+  Check(SendCommand(socket_path, bridge_connect, &response),
+        "send connect with bridge response fields");
+  Check(response.value("ok", false) == true,
+        "bridge connect: ok=true (additive params accepted)");
+  Check(controller.last_request.bridge_response.target_machine == "456064246",
+        "bridge connect: target_machine passed through");
+  Check(controller.last_request.bridge_response.bridge_sid ==
+            "bs-7f3a1c2e-0d4b-4c6a-9e8f-2a5b7c9d1e3f",
+        "bridge connect: bridge_sid passed through");
+  Check(controller.last_request.bridge_response.bridge_host ==
+            "bh-3e9c1a72b4f08d51",
+        "bridge connect: bridge_host passed through");
+  Check(controller.last_request.bridge_response.worker_id == "w-1a2b3c4d",
+        "bridge connect: worker_id passed through");
+  Check(controller.last_request.bridge_response.transport == "bridge",
+        "bridge connect: transport passed through");
+  Check(controller.last_request.bridge_response.machine ==
+            "brg-Q6FU0K7znAnQlKfrZZR2ag",
+        "bridge connect: machine passed through");
+  // Non-string additive params are treated as absent (old shells/robustness).
+  Check(SendCommand(socket_path,
+                    {{"id", 15},
+                     {"cmd", "connect"},
+                     {"params",
+                      {{"service", "123456789"},
+                       {"ticket", "ok"},
+                       {"target_machine", 42}}}},
+                    &response),
+        "send connect with malformed bridge response field");
+  Check(controller.last_request.bridge_response.empty(),
+        "malformed additive field ignored (no crash, legacy behaviour)");
 
   server.Stop();
   ::unlink(socket_path.c_str());

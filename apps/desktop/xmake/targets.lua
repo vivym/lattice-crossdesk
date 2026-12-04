@@ -302,6 +302,23 @@ function setup_targets()
             add_syslinks("pthread")
             add_files("apps/desktop/tests/bridge_admission_test.cpp",
                 "apps/desktop/src/viewer/bridge_admission.cpp")
+
+        -- C1/v2 PoP for the viewer as hop B client (contracts/bridge-ticket.md
+        -- §3.6/§10.1/§12 #8): canonical selection by ticket aud (v1 direct vs
+        -- v2 bridge), frozen golden vectors from contracts/bridge-vectors.json,
+        -- bridge claim shape checks, wrong bridge_sid/target_machine binding,
+        -- legacy v1 regression, bridge-ticket response field consistency and
+        -- tolerant hop B `bridge` signaling-row consumption. Pure logic: no
+        -- Slint, no MiniRTC, no network.
+        target("viewer_pop_key_test")
+            set_kind("binary")
+            set_default(false)
+            set_languages("c++20")
+            add_packages("nlohmann_json", "openssl3")
+            add_includedirs("apps/desktop/src")
+            add_syslinks("pthread")
+            add_files("apps/desktop/tests/viewer_pop_key_test.cpp",
+                "apps/desktop/src/viewer/pop_key.cpp")
     end
 
     target("connection_status_protocol_test")

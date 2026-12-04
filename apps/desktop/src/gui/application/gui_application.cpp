@@ -2882,6 +2882,28 @@ void GuiApplication::StartViewerControl() {
       if (code) *code = viewer::kConnectCodeTicketInvalid;
       return false;
     }
+    // bridge-ticket.md §12 #8：新壳可把控制面 bridge-ticket 响应的 additive
+    // 字段（target_machine/transport/...）原样透传；viewer 只做与票据 claims
+    // 的本地一致性校验和诊断。旧壳不传时 response 全空，直连路径不变。
+    std::string bridge_response_error;
+    if (!viewer::ValidateBridgeTicketResponse(claims, req.service,
+                                              req.bridge_response,
+                                              &bridge_response_error)) {
+      if (error) *error = "ticket: " + bridge_response_error;
+      if (code) *code = viewer::kConnectCodeTicketInvalid;
+      return false;
+    }
+    if (claims.IsBridge()) {
+      // 日志只含公开 ID 与诊断字段：不打印票据正文/cnf 证据/会话密钥。
+      // （bridge_sid 是控制面分配的非敏感 ID；jti 只在前 8 字符出现。）
+      LOG_INFO(
+          "viewer: bridge C1 ticket [{}] aud=crossdesk-bridge (v2 PoP) "
+          "rendezvous=[{}] target_machine=[{}] bridge_sid=[{}] "
+          "worker_id=[{}] transport=[{}]",
+          claims.jti.substr(0, 8), claims.machine, claims.target_machine,
+          claims.bridge_sid, claims.worker_id,
+          claims.transport.empty() ? std::string("bridge") : claims.transport);
+    }
 
     // 现场 e2e §8.1：全新 viewer 的 signaling 首登慢于控制 socket，壳会在
     // ready 前发 connect，MiniRTC 的 join 本地提交返回 -1。这里在控制线程

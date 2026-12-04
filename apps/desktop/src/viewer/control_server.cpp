@@ -15,7 +15,18 @@ namespace crossdesk::viewer {
 
 namespace {
 constexpr size_t kMaxLine = 1 << 20;  // 1 MiB
+constexpr size_t kMaxBridgeField = 512;
+
+// connect 的可选 additive 字符串参数（bridge-ticket.md §3.2/§12 #8）：
+// 缺省/非字符串都按“未提供”处理，旧壳的请求逐字节兼容。
+std::string OptionalString(const nlohmann::json& params, const char* key) {
+  const auto field = params.find(key);
+  if (field == params.end() || !field->is_string()) return {};
+  const std::string value = field->get<std::string>();
+  if (value.size() > kMaxBridgeField) return {};
+  return value;
 }
+}  // namespace
 
 ControlServer::ControlServer(std::string socket_path,
                              SessionController* controller)
@@ -160,6 +171,13 @@ void ControlServer::HandleLine(const std::string& line) {
     cr.display = params.value("display", 0);
     cr.fps = params.value("fps", 0);
     cr.codec = params.value("codec", "");
+    // bridge-ticket 响应的 additive 字段：新壳可透传，旧壳/直连票留空。
+    cr.bridge_response.machine = OptionalString(params, "machine");
+    cr.bridge_response.target_machine = OptionalString(params, "target_machine");
+    cr.bridge_response.bridge_sid = OptionalString(params, "bridge_sid");
+    cr.bridge_response.bridge_host = OptionalString(params, "bridge_host");
+    cr.bridge_response.worker_id = OptionalString(params, "worker_id");
+    cr.bridge_response.transport = OptionalString(params, "transport");
     if (cr.service.empty() || cr.ticket.empty()) {
       resp = {{"id", id}, {"ok", false}, {"error", "service and ticket required"}};
     } else if (!controller_->Connect(cr, &error, &code)) {

@@ -10,17 +10,25 @@
 
 #include <nlohmann/json.hpp>
 
+#include "pop_key.h"
+
 namespace crossdesk::viewer {
 
 struct ConnectRequest {
-  std::string service;   // 目标设备 ID（= join 的 transmission_id）
-  // 控制服务签发的 JWT 票据（contracts/ticket.md §2）。只经 socket 传给
-  // viewer：不进 argv、不再塞进 join 的 password。viewer 用会话密钥对
-  // canonical 原文签名，join 时以 ticket/cnf_sig/cnf_ts 独立字段呈递。
+  std::string service;   // 目标设备 ID（= join 的 transmission_id；bridge 模式为
+                         // rendezvous id，契约 bridge-ticket.md §3.2）
+  // 控制服务签发的 JWT 票据（contracts/ticket.md §2、bridge-ticket.md §3）。
+  // 只经 socket 传给 viewer：不进 argv、不再塞进 join 的 password。viewer 用
+  // 会话密钥对 canonical 原文签名（按 aud 选 v1/v2），join 时以
+  // ticket/cnf_sig/cnf_ts 独立字段呈递。
   std::string ticket;
   int display = 0;
   int fps = 0;           // 0 = 不指定
   std::string codec;     // h264 / h265 / av1，空 = 默认
+  // 控制面 bridge-ticket 响应的 additive 字段（bridge-ticket.md §3.2/§12 #8）。
+  // 新壳取票后可在 connect 里原样透传；旧壳不传时全空，行为与旧版一致。
+  // viewer 只做与票据 claims 的本地一致性校验和诊断，不据此做信任决策。
+  BridgeTicketResponseFields bridge_response;
 };
 
 struct TransferPolicy {

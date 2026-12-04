@@ -11,7 +11,8 @@
 | `control_server.h/.cpp` | Unix socket 服务端：`chmod 0600`、单客户端、逐行 JSON |
 | `hook_session_controller.h/.cpp` | 用 `ViewerHooks` 注入实现，把调用切到 UI 线程 |
 | `connect_ready.h/.cpp` | connect 前等待 signaling ready 的超时/轮询/短退避重试纯逻辑（无 Slint 依赖，可单测） |
-| `pop_key.h/.cpp` | 会话 Ed25519 密钥（OpenSSL EVP，仅内存）、canonical 原文、票据声明解析与签名 |
+| `pop_key.h/.cpp` | 会话 Ed25519 密钥（OpenSSL EVP，仅内存）、v1/v2 canonical 原文、票据声明解析、按 aud 选择 canonical 与签名 |
+| `bridge_row.h` | hop B `bridge` 信令行的只读/容错解析（诊断用，不参与授权） |
 | `bridge_admission.h/.cpp` | 容器侧 C4 admission 校验钩子（离线 RS256、JWK/JWKS/PEM 本地公钥、一次性 jti、§6.3 绑定） |
 | `ui_thread.h` | `slint::blocking_invoke_from_event_loop` 封装 |
 | `control_config.h/.cpp` | `--viewer` / `--no-ui` 等全局运行标志 |
@@ -66,9 +67,11 @@ viewer 启动时就生成该密钥：OpenSSL `EVP_PKEY_Q_keygen("ED25519")`，�
 
 - `ticket` 是控制面针对本次会话签发的票据；`password` 不再承载票据，远端
   join 也不再发送口令（`contracts/ticket.md` §3：`password` 仅供设备登录）。
-- viewer 从 JWT payload 解出 `jti`、`machine`（只解码，不验签——票据真实性
-  由控制面/信令服务端校验），本地核对 `machine == service` 防止误连。
-- join 前用会话私钥签名 canonical 原文，`cnf_ts` 取发起连接时的 Unix 秒：
+- viewer 从 JWT payload 解出 `aud`/`jti`/`machine`（只解码，不验签——票据
+  真实性由控制面/信令服务端校验），本地核对 `machine == service` 防止误连；
+  bridge C1 票的 `machine` 是 rendezvous id（= join 的 `transmission_id`）。
+- 按票据 `aud` 选择 PoP canonical（`contracts/bridge-ticket.md` §3.6/§10.1），
+  `cnf_ts` 取发起连接时的 Unix 秒。直连票保持既有 v1 原文：
 
 ```
 lattice-pop-v1
@@ -77,9 +80,27 @@ lattice-pop-v1
 <cnf_ts>
 ```
 
+  bridge C1 票（`aud=crossdesk-bridge`）用 v2 原文，把端到端目标也签进去，
+  票被投到别的 bridge 会话/容器时验签必然失败：
+
+```
+lattice-pop-bridge-v1
+<jti>
+<machine>
+<bridge_sid>
+<target_machine>
+<cnf_ts>
+```
+
   UTF-8，字段以单个 `\n` 分隔，末尾不加换行；Ed25519 签名 64 字节，
-  base64url 无填充（RFC 4648 §5），与 `contracts/ticket.md` §4 一致。
-  签名只在 viewer 进程内做，不从控制 socket 接收。
+  base64url 无填充（RFC 4648 §5），与 `contracts/ticket.md` §4、
+  `contracts/bridge-ticket.md` §3.6 一致。签名只在 viewer 进程内做，不从
+  控制 socket 接收。
+- `params` 可携带控制面 bridge-ticket 响应的 additive 字段（`machine`/
+  `target_machine`/`bridge_sid`/`bridge_host`/`worker_id`/`transport`，
+  `contracts/bridge-ticket.md` §3.2/§12 #8）：旧壳不传，行为与之前完全一致；
+  新壳透传时 viewer 只做与票据 claims 的本地一致性校验（不一致 → `TICKET_INVALID`）
+  和诊断日志，不据此做信任决策。
 
 - join 报文（`join_transmission`）新增独立字段；`password` 不参与远端 join：
 
@@ -341,6 +362,57 @@ per-attempt 超时默认 20s，预算设得比它大没有意义。
   不会重放已提交的 `jti`；提交成功后由 state 事件上报结果；
 - 终态失败（`TICKET_INVALID` 等）立即返回 `ok:false`，由壳决定是否换票重试。
 
+## C1 bridge 票据（hop B 客户端，P0-2）
+
+契约：main 仓 `contracts/bridge-ticket.md` §3（C1）、§3.4（crossdesk-server 先验）、
+§3.5（bridge 二次绑定）、§3.6/§10.1（v2 PoP）、§12 #8（viewer 消费内容）。
+拓扑：viewer 是 **hop B 客户端**，join 的目标是 rendezvous id；crossdesk-server
+（fork +6）先验 C1 并把已验证的 join 上下文转发给 bridge host，二次绑定（§3.5）
+由 bridge 侧完成，**不在 viewer**。
+
+- **取票**：壳调用 control `POST /v1/machines/{machine_id}/bridge-ticket`，把返回的
+  `ticket` 通过控制 socket `connect` 交给 viewer；响应里的 additive 字段
+  （`machine`/`target_machine`/`bridge_sid`/`bridge_host`/`worker_id`/`transport`）
+  可选地原样放进 `connect.params`（见上节），viewer 用它们与票据 claims 做本地
+  一致性校验 + 诊断日志，不据此做信任决策。旧壳只传 `service`/`ticket` 也兼容。
+- **aud 识别与 canonical**：viewer 解析 JWT payload 的 `aud`（只解码、不验签）：
+  - `aud=crossdesk-bridge` → bridge C1，按 §3.6 用 **v2 canonical**
+    （`lattice-pop-bridge-v1` + `bridge_sid`/`target_machine`）；
+  - `aud=crossdesk-host`（或无 `aud` 的历史票）→ 直连，保持 **v1 canonical**
+    `lattice-pop-v1`，字节序列与旧实现一致；
+  - 其它/非字符串 `aud` → 本地 `TICKET_INVALID`（终态，不重试同一张票）。
+- **claims 校验（fail fast）**：C1 票的 `machine` 必须是 rendezvous id、
+  `bridge_sid`/`bridge_host`/`worker_id`/`target_machine` 必须存在且符合
+  `bridge-ticket.md` §1.2 的冻结 ID 形状；`sub` 不得是 `bridge:*`。缺失/形状
+  错误在本地直接失败，日志不含票据正文。直连票的未知/附加声明仍按 additive
+  忽略（旧票回归）。
+- **join 呈递不变**：字段仍是 `ticket`/`cnf_sig`/`cnf_ts`（`MiniRtcSetJoinExtraFields`
+  合并到 `join_transmission` 顶层）；`transmission_id` = 票据 `machine` =
+  rendezvous id。媒体栈（MiniRTC 参数、TURN、编码）零改动。
+- **hop B bridge 行（只读消费）**：信令消息里若带 `bridge`（§3.4 转发给 bridge
+  host 的 join 上下文标记 / §5.2 冻结行形状），`viewer/bridge_row.h` 按
+  `{v:1, bridge_sid, bridge_host, worker_id, target_machine}` 容错解析并在
+  `PeerEventHandler::OnSignalMessage` 记 `INFO`（accepted）或 `WARN`（invalid，
+  reason 只含字段名）。`admission`/`ticket`/`cnf_*` 对 viewer 不透明：不解析、
+  不记录、不回显；行内容不参与授权、不改变 join/媒体行为；无 `bridge` 键的旧行
+  完全不受影响。
+- **失败码**：join 失败行（`user_join_transmission status=failed`）的
+  `error_code` 会记 WARN（`TICKET_*`/`CNF_*`/`BRIDGE_*` 都是终态，重试必须由壳
+  换新票/新会话，`bridge-ticket.md` §11.2）；不重放已提交的 `jti`。
+- **测试**：`apps/desktop/tests/viewer_pop_key_test.cpp`（120 checks）覆盖
+  `contracts/bridge-vectors.json` 的 v1/v2 canonical 与固定签名向量、
+  `tampered-bridge-sid`/`tampered-target-machine`/`tampered-cnf-ts`/
+  `v1-canonical-confusion` 负向量、错 aud、C1 冻结 claims 形状、旧票回归、
+  bridge-ticket 响应字段一致性、bridge 行容错解析与 ID 形状。
+  `xmake b viewer_pop_key_test && xmake r viewer_pop_key_test`，或独立编译
+  `g++ -std=c++17 apps/desktop/tests/viewer_pop_key_test.cpp
+  apps/desktop/src/viewer/pop_key.cpp -Iapps/desktop/src -I<json-include>
+  -lcrypto -lpthread`。
+- **未覆盖**：真实 server/bridge host 的端到端联调（hop B host 属 P0-1 worker
+  信令客户端）、`target_machine`/`transport` 的 UI 展示（当前只进日志；壳可取
+  control 响应自行展示）、按 `perms` 关闭输入转发（属媒体/策略层，本次不改媒体
+  栈）、多会话切换。
+
 ## 托管主机配置与设备 ID（M1）
 
 被控端（`--no-ui`）不再从控制面轮询 `/v1/host-config`（该端点已删除）。启动配置由
@@ -454,15 +526,20 @@ JWT（`aud=lattice-bridge-admission`、`kid=admission-1`、RS256、TTL 60 s、�
   （覆盖正/过期/时钟窗/错 aud/iss/kid/未知 key/错签/篡改/重放/JWKS 轮换/绑定字段/
   enforce 关闭/未配置公钥/回包溢出/超大 join/失败通知 等 150 checks）。
 - **未覆盖**：真实 control JWKS 轮换分发（当前按本地文件替换 + 未知 kid 刷新）、
-  网络获取（按契约不做，避免阻塞 join）、`crossdesk-server` 转发 `bridge` 行（另一 fork）、
-  真实三端 e2e。
+  网络获取（按契约不做，避免阻塞 join）、真实三端 e2e。`crossdesk-server`
+  `+6`（`lattice-1.1.43+6`）已在 C3 验签后原生转发白名单 `bridge` 行，钩子
+  已具备真实输入。
 
 ## 未做
 
 - 独立 `crossdesk-viewer` 构建目标（V1–V4 瘦身，目前仍是同一二进制的运行模式）；
 - socket 对端校验（`SO_PEERCRED`），同用户进程可复用票据；
 - `max_kbps → quality` 的精确映射与多会话切换；
-- 票据到期前的自动续票（壳按 300s TTL 重新取票）；
+- 票据到期前的自动续票（壳按 300s TTL 重新取票）；bridge C1 的
+  `target_machine`/`transport` 仅进日志，未接 UI/stats（壳可先直接用 control
+  响应展示）；按 C1 `perms` 关闭输入转发未做（属媒体/策略层）；
+- 真实 viewer ↔ 真实 crossdesk-server/bridge host 的 hop B 端到端联调
+  （依赖 P0-1 worker 信令客户端与真实 TURN）；
 - 设备 ID 的「agent 侧变化重报」：host 只在每次信令连接成功时写文件，而
   `lattice-agent` 目前只在启动时读一次；启动顺序/重报策略见
   `deploy/host-units/README.md`；

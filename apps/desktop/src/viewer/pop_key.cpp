@@ -17,6 +17,12 @@ constexpr char kBase64UrlAlphabet[] =
 constexpr size_t kEd25519PublicKeySize = 32;
 constexpr size_t kEd25519SignatureSize = 64;
 
+// 与 crossdesk-server ticket_verifier 的字段上限一致（契约 §1.3 票据最大
+// 8 KB；单个声明/ID 只是防御上限）。
+constexpr size_t kMaxAudienceBytes = 256;
+constexpr size_t kMaxJtiBytes = 256;
+constexpr size_t kMaxMachineBytes = 128;
+
 int Base64UrlValue(char c) {
   if (c >= 'A' && c <= 'Z') return c - 'A';
   if (c >= 'a' && c <= 'z') return c - 'a' + 26;
@@ -27,7 +33,7 @@ int Base64UrlValue(char c) {
 }
 
 bool ContainsLineBreak(const std::string& value) {
-  // jti/machine 会原样进入 canonical 原文，换行会改变字段边界。
+  // jti/machine 等字段会原样进入 canonical 原文，换行会改变字段边界。
   return value.find('\n') != std::string::npos ||
          value.find('\r') != std::string::npos;
 }
@@ -35,6 +41,68 @@ bool ContainsLineBreak(const std::string& value) {
 bool Fail(std::string* error, const char* message) {
   if (error) *error = message;
   return false;
+}
+
+bool HasPrefix(const std::string& value, const char* prefix) {
+  const std::string p(prefix);
+  return value.size() >= p.size() && value.compare(0, p.size(), p) == 0;
+}
+
+bool IsLowerHex(const std::string& value) {
+  if (value.empty()) return false;
+  for (const char c : value) {
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+  }
+  return true;
+}
+
+bool IsBase64UrlChar(char c) {
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+         (c >= '0' && c <= '9') || c == '-' || c == '_';
+}
+
+bool IsLowerUuidV4(const std::string& value) {
+  if (value.size() != 36) return false;
+  for (size_t i = 0; i < value.size(); ++i) {
+    if (i == 8 || i == 13 || i == 18 || i == 23) {
+      if (value[i] != '-') return false;
+    } else if (!((value[i] >= '0' && value[i] <= '9') ||
+                 (value[i] >= 'a' && value[i] <= 'f'))) {
+      return false;
+    }
+  }
+  // UUIDv4：版本位 4，variant 位 8/9/a/b（契约 §1.2）。
+  return value[14] == '4' && (value[19] == '8' || value[19] == '9' ||
+                              value[19] == 'a' || value[19] == 'b');
+}
+
+// 读取一个可选字符串声明。缺失 -> true/留空；存在但类型/长度/换行非法 ->
+// false。required 为 true 时缺失也算失败。
+bool ReadOptionalClaimString(const nlohmann::json& document, const char* key,
+                             size_t max_bytes, bool required, std::string* out,
+                             std::string* error) {
+  out->clear();
+  const auto field = document.find(key);
+  if (field == document.end()) {
+    if (!required) return true;
+    if (error) *error = std::string("ticket payload has no string ") + key;
+    return false;
+  }
+  if (!field->is_string()) {
+    if (error) *error = std::string("ticket ") + key + " is not a string";
+    return false;
+  }
+  const std::string value = field->get<std::string>();
+  if (value.empty() || value.size() > max_bytes) {
+    if (error) *error = std::string("ticket ") + key + " is empty or too long";
+    return false;
+  }
+  if (ContainsLineBreak(value)) {
+    if (error) *error = std::string("ticket ") + key + " contains a line break";
+    return false;
+  }
+  *out = value;
+  return true;
 }
 
 }  // namespace
@@ -95,6 +163,42 @@ bool Base64UrlDecode(const std::string& text, std::string* out) {
   return true;
 }
 
+bool IsRendezvousId(const std::string& value) {
+  // 契约 §1.2：`brg-` + 22 字符 base64url（无填充，128 bit CSPRNG）。
+  if (value.size() != 26 || !HasPrefix(value, "brg-")) return false;
+  for (size_t i = 4; i < value.size(); ++i) {
+    if (!IsBase64UrlChar(value[i])) return false;
+  }
+  return true;
+}
+
+bool IsBridgeHostId(const std::string& value) {
+  // 契约 §1.2：`bh-` + 16 位小写 hex。
+  return value.size() == 19 && HasPrefix(value, "bh-") &&
+         IsLowerHex(value.substr(3));
+}
+
+bool IsBridgeSid(const std::string& value) {
+  // 契约 §1.2：`bs-` + UUIDv4（小写）。
+  return value.size() == 39 && HasPrefix(value, "bs-") &&
+         IsLowerUuidV4(value.substr(3));
+}
+
+bool IsWorkerId(const std::string& value) {
+  // 契约 §1.2：`w-` + 8 位小写 hex。
+  return value.size() == 10 && HasPrefix(value, "w-") &&
+         IsLowerHex(value.substr(2));
+}
+
+bool IsTargetMachineId(const std::string& value) {
+  // 契约 §1.2：容器 CrossDesk device id，十进制数字串。
+  if (value.empty() || value.size() > 32) return false;
+  for (const char c : value) {
+    if (c < '0' || c > '9') return false;
+  }
+  return true;
+}
+
 std::string BuildPopCanonicalString(const std::string& jti,
                                     const std::string& machine,
                                     int64_t cnf_ts) {
@@ -105,6 +209,30 @@ std::string BuildPopCanonicalString(const std::string& jti,
   text.append(jti);
   text.push_back('\n');
   text.append(machine);
+  text.push_back('\n');
+  text.append(std::to_string(cnf_ts));
+  return text;
+}
+
+std::string BuildPopCanonicalStringV2(const std::string& jti,
+                                      const std::string& machine,
+                                      const std::string& bridge_sid,
+                                      const std::string& target_machine,
+                                      int64_t cnf_ts) {
+  // bridge-ticket.md §3.6：字段顺序固定，末尾不加换行；bridge_sid 与
+  // target_machine 进入签名原文实现端到端绑定。
+  std::string text;
+  text.reserve(sizeof(kPopBridgeProtocolDomain) + jti.size() + machine.size() +
+               bridge_sid.size() + target_machine.size() + 48);
+  text.append(kPopBridgeProtocolDomain);
+  text.push_back('\n');
+  text.append(jti);
+  text.push_back('\n');
+  text.append(machine);
+  text.push_back('\n');
+  text.append(bridge_sid);
+  text.push_back('\n');
+  text.append(target_machine);
   text.push_back('\n');
   text.append(std::to_string(cnf_ts));
   return text;
@@ -131,19 +259,35 @@ bool ParsePopTicketClaims(const std::string& jwt, PopTicketClaims* claims,
   }
 
   PopTicketClaims parsed;
-  if (!document.contains("jti") || !document["jti"].is_string()) {
-    return Fail(error, "ticket payload has no string jti");
+
+  // bridge-ticket.md §3.6/§10.1：按 aud 选择 canonical。旧票可能没有 aud 声明
+  // （历史实现不解析 aud），按直连 v1 处理，保持既有行为；显式出现未知 aud
+  // 是终态错误（服务端会拒绝，viewer 不必等一次失败的 join）。
+  {
+    const auto aud = document.find("aud");
+    if (aud != document.end()) {
+      if (!aud->is_string()) return Fail(error, "ticket aud is not a string");
+      parsed.aud = aud->get<std::string>();
+      if (parsed.aud.size() > kMaxAudienceBytes || ContainsLineBreak(parsed.aud)) {
+        return Fail(error, "ticket aud is invalid");
+      }
+      if (parsed.aud == kTicketAudienceBridge) {
+        parsed.mode = TicketMode::kBridge;
+      } else if (parsed.aud == kTicketAudienceDirect) {
+        parsed.mode = TicketMode::kDirect;
+      } else {
+        return Fail(error, "ticket aud is not a supported audience");
+      }
+    }
   }
-  parsed.jti = document["jti"].get<std::string>();
-  if (parsed.jti.empty() || ContainsLineBreak(parsed.jti)) {
-    return Fail(error, "ticket jti is empty or contains a line break");
+
+  if (!ReadOptionalClaimString(document, "jti", kMaxJtiBytes,
+                               /*required=*/true, &parsed.jti, error)) {
+    return false;
   }
-  if (!document.contains("machine") || !document["machine"].is_string()) {
-    return Fail(error, "ticket payload has no string machine");
-  }
-  parsed.machine = document["machine"].get<std::string>();
-  if (parsed.machine.empty() || ContainsLineBreak(parsed.machine)) {
-    return Fail(error, "ticket machine is empty or contains a line break");
+  if (!ReadOptionalClaimString(document, "machine", kMaxMachineBytes,
+                               /*required=*/true, &parsed.machine, error)) {
+    return false;
   }
   if (document.contains("exp")) {
     if (!document["exp"].is_number_integer()) {
@@ -151,6 +295,53 @@ bool ParsePopTicketClaims(const std::string& jwt, PopTicketClaims* claims,
     }
     parsed.exp = document["exp"].get<int64_t>();
   }
+
+  if (parsed.mode == TicketMode::kBridge) {
+    // bridge-ticket.md §3.1：C1 的冻结声明。缺失/形状错误一律失败（消费方
+    // 不猜测）；machine 必须是 rendezvous id（= join 的 transmission_id）。
+    if (!IsRendezvousId(parsed.machine)) {
+      return Fail(error, "bridge ticket machine is not a rendezvous id");
+    }
+    if (!ReadOptionalClaimString(document, "bridge_sid", kMaxJtiBytes,
+                                 /*required=*/true, &parsed.bridge_sid,
+                                 error) ||
+        !IsBridgeSid(parsed.bridge_sid)) {
+      return Fail(error, "missing/invalid bridge_sid claim");
+    }
+    if (!ReadOptionalClaimString(document, "bridge_host", kMaxJtiBytes,
+                                 /*required=*/true, &parsed.bridge_host,
+                                 error) ||
+        !IsBridgeHostId(parsed.bridge_host)) {
+      return Fail(error, "missing/invalid bridge_host claim");
+    }
+    if (!ReadOptionalClaimString(document, "worker_id", kMaxJtiBytes,
+                                 /*required=*/true, &parsed.worker_id,
+                                 error) ||
+        !IsWorkerId(parsed.worker_id)) {
+      return Fail(error, "missing/invalid worker_id claim");
+    }
+    if (!ReadOptionalClaimString(document, "target_machine", kMaxJtiBytes,
+                                 /*required=*/true, &parsed.target_machine,
+                                 error) ||
+        !IsTargetMachineId(parsed.target_machine)) {
+      return Fail(error, "missing/invalid target_machine claim");
+    }
+    // transport 是辅助声明（非安全判据），只校验形状；缺失时留空。
+    if (!ReadOptionalClaimString(document, "transport", kMaxAudienceBytes,
+                                 /*required=*/false, &parsed.transport,
+                                 error)) {
+      return false;
+    }
+    // 契约 §3.1：C1 的 sub 是用户，永不是 `bridge:` 特权主体。viewer 侧只做
+    // fail fast（信任决策仍在服务端/bridge）。
+    const auto sub = document.find("sub");
+    if (sub != document.end() && sub->is_string() &&
+        sub->get_ref<const std::string&>().rfind("bridge:", 0) == 0) {
+      return Fail(error, "bridge ticket has a bridge subject");
+    }
+  }
+  // 直连票：未知/附加声明一律忽略（additive），与旧实现逐字节一致。
+
   *claims = std::move(parsed);
   return true;
 }
@@ -225,6 +416,55 @@ bool InitializePopSessionKey(std::string* error) {
   return true;
 }
 
+bool ValidateBridgeTicketResponse(const PopTicketClaims& claims,
+                                  const std::string& join_target,
+                                  const BridgeTicketResponseFields& response,
+                                  std::string* error) {
+  if (response.empty()) return true;
+  if (!claims.IsBridge()) {
+    return Fail(error,
+                "bridge-ticket response fields provided for a direct ticket");
+  }
+  const auto check = [error](const char* name, const std::string& provided,
+                             const std::string& claimed) {
+    if (provided.empty()) return true;
+    if (provided == claimed) return true;
+    if (error) {
+      *error = std::string("bridge response ") + name +
+               " does not match the ticket";
+    }
+    return false;
+  };
+  if (!check("machine", response.machine, claims.machine)) return false;
+  if (!response.machine.empty() && response.machine != join_target) {
+    return Fail(error, "bridge response machine is not the join target");
+  }
+  if (!check("target_machine", response.target_machine,
+             claims.target_machine) ||
+      !check("bridge_sid", response.bridge_sid, claims.bridge_sid) ||
+      !check("bridge_host", response.bridge_host, claims.bridge_host) ||
+      !check("worker_id", response.worker_id, claims.worker_id) ||
+      !check("transport", response.transport, claims.transport)) {
+    return false;
+  }
+  // 提供的字段本身也必须是冻结形状（防止壳把别的机器/会话 ID 透传进来）。
+  if (!response.target_machine.empty() &&
+      !IsTargetMachineId(response.target_machine)) {
+    return Fail(error, "bridge response target_machine is invalid");
+  }
+  if (!response.bridge_sid.empty() && !IsBridgeSid(response.bridge_sid)) {
+    return Fail(error, "bridge response bridge_sid is invalid");
+  }
+  if (!response.bridge_host.empty() &&
+      !IsBridgeHostId(response.bridge_host)) {
+    return Fail(error, "bridge response bridge_host is invalid");
+  }
+  if (!response.worker_id.empty() && !IsWorkerId(response.worker_id)) {
+    return Fail(error, "bridge response worker_id is invalid");
+  }
+  return true;
+}
+
 bool BuildPopJoinAuth(const std::string& ticket, int64_t cnf_ts,
                       PopTicketClaims* claims, std::string* cnf_sig,
                       std::string* error) {
@@ -234,8 +474,20 @@ bool BuildPopJoinAuth(const std::string& ticket, int64_t cnf_ts,
   if (cnf_ts <= 0) return Fail(error, "invalid cnf_ts");
   PopTicketClaims parsed;
   if (!ParsePopTicketClaims(ticket, &parsed, error)) return false;
-  const std::string text =
-      BuildPopCanonicalString(parsed.jti, parsed.machine, cnf_ts);
+  std::string text;
+  if (parsed.mode == TicketMode::kBridge) {
+    // ParsePopTicketClaims 已校验形状；这里再断言一次，避免调用方传入手工
+    // 构造的 claims 时签出语义不完整的 v2 原文（fail closed）。
+    if (!IsRendezvousId(parsed.machine) || !IsBridgeSid(parsed.bridge_sid) ||
+        !IsTargetMachineId(parsed.target_machine)) {
+      return Fail(error, "bridge ticket claims are incomplete");
+    }
+    text = BuildPopCanonicalStringV2(parsed.jti, parsed.machine,
+                                     parsed.bridge_sid, parsed.target_machine,
+                                     cnf_ts);
+  } else {
+    text = BuildPopCanonicalString(parsed.jti, parsed.machine, cnf_ts);
+  }
   auto signature = PopSessionKey::Instance().SignText(text, error);
   if (signature.empty()) return false;
   *cnf_sig = std::move(signature);

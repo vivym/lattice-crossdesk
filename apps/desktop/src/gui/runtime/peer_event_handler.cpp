@@ -27,6 +27,7 @@
 #include "runtime/gui_runtime.h"
 #include "screen_capturer.h"
 #include "viewer/bridge_admission.h"
+#include "viewer/bridge_row.h"
 #include "viewer/device_id_file.h"
 #if defined(__linux__) && !defined(__OHOS__)
 #include "platform/linux/headless/headless_console.h"
@@ -190,6 +191,23 @@ void PeerEventHandler::OnSignalMessage(const char* message, size_t size,
     return;
   }
   std::string type = j["type"].get<std::string>();
+  // hop B bridge 行（bridge-ticket.md §3.4 末/§5.2）：bridge 模式下信令可能
+  // 携带 `bridge` 对象或标记。viewer 只做诊断消费：不把行内容当授权依据、
+  // 不改变 join/媒体行为；旧消息（无 `bridge` 键）完全跳过。
+  {
+    viewer::BridgeSignalRow bridge_row;
+    const auto bridge_state = viewer::ReadBridgeSignalRow(j, &bridge_row);
+    if (bridge_state == viewer::BridgeSignalRowState::kAccepted) {
+      LOG_INFO(
+          "viewer: bridge signal row accepted [type={}] bridge_sid=[{}] "
+          "bridge_host=[{}] worker_id=[{}] target_machine=[{}]",
+          type, bridge_row.bridge_sid, bridge_row.bridge_host,
+          bridge_row.worker_id, bridge_row.target_machine);
+    } else if (bridge_state == viewer::BridgeSignalRowState::kInvalid) {
+      LOG_WARN("viewer: ignoring invalid bridge signal row [type={}]: {}", type,
+               bridge_row.reason);
+    }
+  }
 #ifdef _WIN32
   if (runtime->unattended_host_ && runtime->local_host_ &&
       (type == "presence" || type == "presence_update" ||
@@ -205,7 +223,25 @@ void PeerEventHandler::OnSignalMessage(const char* message, size_t size,
       j["status"] == "failed" && j.contains("transmission_id") &&
       j["transmission_id"].is_string()) {
     const auto props = runtime->FindRemoteSession(j["transmission_id"].get<std::string>());
-    if (props && !props->closing_) props->connection_auth_.Rejected(j);
+    if (props && !props->closing_) {
+      props->connection_auth_.Rejected(j);
+      // bridge-ticket.md §11.2：C1 失败对客户端只暴露粗粒度 code；TICKET_*/
+      // CNF_* 是终态（重试必须换新票），日志保留 code 便于壳/运维分类。
+      // 不含票据正文/cnf 证据。
+      std::string error_code;
+      if (j.contains("error_code") && j["error_code"].is_string()) {
+        error_code = j["error_code"].get<std::string>();
+      }
+      const bool ticket_failure =
+          error_code.rfind("TICKET_", 0) == 0 ||
+          error_code.rfind("CNF_", 0) == 0 ||
+          error_code.rfind("BRIDGE_", 0) == 0 ||
+          error_code.rfind("bridge_", 0) == 0;
+      if (ticket_failure) {
+        LOG_WARN("viewer: join rejected code={} (new ticket required)",
+                 error_code);
+      }
+    }
   } else if (type == "announcements_changed") {
     runtime->announcements_.Refresh(j.contains("reset_pages") && j["reset_pages"] == true);
   } else if (type == "announcements") {
