@@ -12,6 +12,7 @@
 | `hook_session_controller.h/.cpp` | 用 `ViewerHooks` 注入实现，把调用切到 UI 线程 |
 | `connect_ready.h/.cpp` | connect 前等待 signaling ready 的超时/轮询/短退避重试纯逻辑（无 Slint 依赖，可单测） |
 | `pop_key.h/.cpp` | 会话 Ed25519 密钥（OpenSSL EVP，仅内存）、canonical 原文、票据声明解析与签名 |
+| `bridge_admission.h/.cpp` | 容器侧 C4 admission 校验钩子（离线 RS256、JWK/JWKS/PEM 本地公钥、一次性 jti、§6.3 绑定） |
 | `ui_thread.h` | `slint::blocking_invoke_from_event_loop` 封装 |
 | `control_config.h/.cpp` | `--viewer` / `--no-ui` 等全局运行标志 |
 | `config_source.h/.cpp` | 托管主机的启动配置：白名单环境变量覆盖可选 INI（`--config-file` / `CROSSDESK_CONFIG_FILE`），只读、只在内存生效 |
@@ -397,6 +398,64 @@ INI `reset_device_cache_on_auth_failure=false` 关闭，托管主机走 env > IN
 `rejected the cached device identity`、`Backed up rejected device credential cache`、
 `Re-registering the device`、`Registered a new device identity`、
 `giving up on the automatic retry`。
+
+## C4 容器 admission 校验钩子（M1-6）
+
+契约：main 仓 `contracts/bridge-ticket.md` §6。control 为每个 bridge 会话签发一次性
+JWT（`aud=lattice-bridge-admission`、`kid=admission-1`、RS256、TTL 60 s、一次性
+`jti`），bridge worker 在 hop A 的 join 扩展行里带给容器：
+
+```json
+{ "type": "join_transmission", "transmission_id": "<容器 device id>", ...
+  "bridge": { "v": 1, "admission": "<C4 JWT>", "bridge_sid": "bs-…",
+              "bridge_host": "bh-…", "worker_id": "w-…",
+              "target_machine": "<容器 device id>" } }
+```
+
+容器 host fork 在**信号层把 join 交给 MiniRTC 之前**离线校验它（`viewer/bridge_admission.*`，
+纯逻辑、无 Slint/MiniRTC/网络依赖）：
+
+| §6.3 | 校验 | 失败码 |
+|---|---|---|
+| 1 | join 带 `bridge` 行、`v==1`、`admission` 非空 JWT | `BRIDGE_ADMISSION_MISSING` |
+| 2 | RS256 验签（本地公钥，`kid` 选择；未知 `kid` 只触发一次本地文件刷新，绝不联网）、`aud`/`iss` 精确匹配 | `BRIDGE_ADMISSION_INVALID` |
+| 3 | `nbf <= now+60`、`exp >= now-60`、`exp <= now+300`、`nbf < exp` | `BRIDGE_ADMISSION_EXPIRED` |
+| 4 | `target_machine == 本机 device id`（`client_id_`） | `BRIDGE_ADMISSION_INVALID` |
+| 5 | `bridge_sid`/`bridge_host`/`worker_id` 与 join 行一致；`sub == bridge:<bridge_host>`；join 带 C3 `ticket` 时 `C4.sub == ticket.sub` | `BRIDGE_ADMISSION_INVALID` |
+| 6 | `jti` 进程内一次性缓存（TTL=`exp`，容量上限 4096；重放/缓存耗尽都 fail closed） | `BRIDGE_ADMISSION_REPLAY` |
+| 7 | 通过后记录审计 `bridge.admission.accept`；拒绝记录 `bridge.admission.reject`（只带 code/reason/jti 前缀，不含 token） | — |
+
+- **token 来源**：契约路径是 hop A join 的 `bridge` 扩展字段（`MiniRtcSetJoinExtraFields`
+  在 worker 侧写入）。当前 `crossdesk-server` fork 的 `FinishJoin` 尚未把该行转发给容器
+  host（M0-2 剩余接线），所以真实链路里钩子还看不到 token；一旦 server 转发，钩子即生效。
+  容器不另设文件/控制 socket 通道：非契约通道无法把 token 绑定到具体 join。
+- **集成点**：`PeerEventHandler::OnSignalExchange`（MiniRTC `IncomingMessage` 阶段）在
+  `device_login_` 未占用时调用 `viewer::FilterIncomingJoinSignal`。接受 → 原样交给
+  MiniRTC；拒绝 → **消费该 join**（MiniRTC 不建 peer、不协商媒体）并向信令服务回
+  `{"type":"bridge_admission_rejected","error_code":…,"reason":…}`（不含 token；
+  当前 server 对未知类型仅 WARN，guest 由 delivery 超时失败，等效 fail closed）。
+  回包放不进 8 KiB 缓冲时返回 `-1` 直接失败，绝不降级放行。
+- **直连模式不变**：没有 `bridge` 行的 join 原样放行，不做任何 C4 处理；
+  `status=failed` 的 join 失败通知（guest 侧错误路径）也不是 admission 判定，原样放行。
+  超过 64 KiB 且仍带 `bridge`/`join_transmission` 特征的信号无法安全解析 → 按 fail closed 消费。
+- **配置**（启动时读一次，具体见 `AdmissionConfigFromEnvironment`）：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `CROSSDESK_BRIDGE_ADMISSION_PUBKEY_FILE` | 未设置 | control admission 公钥文件（JWKS / 单 JWK / PEM），**未配置且 enforce 开启 → 拒绝 bridge join（fail closed，启动 ERROR 日志）** |
+| `CROSSDESK_BRIDGE_ADMISSION_ENFORCE` | `true` | 仅 lab 可关；关闭时 WARN + 按「无 C4」放行，日志标记 degraded。非法值保持开启 |
+| `CROSSDESK_BRIDGE_ADMISSION_ISSUER` | `https://control.lattice.internal` | issuer 精确匹配；私有部署可覆盖 |
+
+- 审计关键字：`Bridge admission enabled`、`Bridge admission accepted`、
+  `Bridge admission rejected: code=… reason=…`、`Bridge admission is enforced but unusable`。
+- 单测（RSA 密钥在测试进程内生成，不提交任何密钥/密文）：
+  `xmake b bridge_admission_test && xmake r bridge_admission_test`，或独立编译
+  `g++ -std=c++17 apps/desktop/tests/bridge_admission_test.cpp apps/desktop/src/viewer/bridge_admission.cpp -Iapps/desktop/src -lcrypto -lpthread`
+  （覆盖正/过期/时钟窗/错 aud/iss/kid/未知 key/错签/篡改/重放/JWKS 轮换/绑定字段/
+  enforce 关闭/未配置公钥/回包溢出/超大 join/失败通知 等 150 checks）。
+- **未覆盖**：真实 control JWKS 轮换分发（当前按本地文件替换 + 未知 kid 刷新）、
+  网络获取（按契约不做，避免阻塞 join）、`crossdesk-server` 转发 `bridge` 行（另一 fork）、
+  真实三端 e2e。
 
 ## 未做
 
