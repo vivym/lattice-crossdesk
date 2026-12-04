@@ -286,6 +286,22 @@ function setup_targets()
                 "apps/desktop/src/viewer/control_server.cpp",
                 "apps/desktop/src/viewer/pop_key.cpp",
                 "apps/desktop/src/viewer/viewer_stats.cpp")
+
+        -- C4 container admission hook (contracts/bridge-ticket.md §6): offline
+        -- RS256 verification of the control-plane admission JWT (JWKS/PEM loaded
+        -- from a local file, unknown-kid refresh, aud/iss/kid/nbf/exp checks, the
+        -- §6.3 join binding fields and the one-time jti replay cache), plus the
+        -- join-signal hook decision and rejection reply. Pure logic: no Slint, no
+        -- MiniRTC, no network; the test generates its RSA keys at run time.
+        target("bridge_admission_test")
+            set_kind("binary")
+            set_default(false)
+            set_languages("c++20")
+            add_packages("nlohmann_json", "openssl3")
+            add_includedirs("apps/desktop/src")
+            add_syslinks("pthread")
+            add_files("apps/desktop/tests/bridge_admission_test.cpp",
+                "apps/desktop/src/viewer/bridge_admission.cpp")
     end
 
     target("connection_status_protocol_test")

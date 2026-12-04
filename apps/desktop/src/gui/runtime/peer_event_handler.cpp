@@ -12,6 +12,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -25,6 +26,7 @@
 #include "rendering/video_frame_diagnostics.h"
 #include "runtime/gui_runtime.h"
 #include "screen_capturer.h"
+#include "viewer/bridge_admission.h"
 #include "viewer/device_id_file.h"
 #if defined(__linux__) && !defined(__OHOS__)
 #include "platform/linux/headless/headless_console.h"
@@ -85,6 +87,65 @@ void PeerEventHandler::SendClientInfo(MiniRtcPeerPtr* peer,
 
 PeerEventHandler::PeerEventHandler(GuiRuntime& owner) : owner_(owner) {
   owner_.transfers_.Connected(this, "");
+  // C4 bridge admission (contracts/bridge-ticket.md §6.3): load the control
+  // plane admission public key once at startup so a missing/unusable key is a
+  // loud, fail-closed condition instead of a silent bypass on the first join.
+  const auto admission = viewer::EnsureAdmissionBootstrap();
+  if (!admission.enforce) {
+    LOG_WARN(
+        "Bridge admission enforcement is disabled "
+        "(CROSSDESK_BRIDGE_ADMISSION_ENFORCE); bridge joins are accepted "
+        "without C4 (degraded)");
+    if (!admission.keys_loaded && !admission.pubkey_file.empty()) {
+      LOG_WARN("Bridge admission key file {} is unusable: {}",
+               admission.pubkey_file, admission.error);
+    }
+  } else if (!admission.keys_loaded) {
+    LOG_ERROR(
+        "Bridge admission is enforced but unusable ({}); bridge-mode joins "
+        "will be rejected",
+        admission.error);
+  } else {
+    LOG_INFO("Bridge admission enabled (key file: {})", admission.pubkey_file);
+  }
+}
+
+int PeerEventHandler::FilterIncomingJoinForAdmission(const char* message, size_t size,
+                                                     char* response, size_t capacity) {
+  auto* verifier = viewer::DefaultAdmissionVerifier();
+  if (!verifier) return 0;
+  const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
+  const auto filter = viewer::FilterIncomingJoinSignal(
+      message, size, std::string(owner_.client_id_), *verifier, now, response, capacity);
+  if (filter.handle_result == 0) {
+    if (filter.admission.degraded) {
+      LOG_WARN(
+          "Bridge join accepted without C4: enforcement is disabled "
+          "(degraded, audit=bridge.admission.degraded)");
+    } else if (filter.bridge_join) {
+      LOG_INFO(
+          "Bridge admission accepted: audit=bridge.admission.accept "
+          "transmission=[{}] jti_prefix=[{}]",
+          filter.admission.transmission_id, filter.admission.jti_prefix);
+    }
+    return 0;
+  }
+  // Fail closed: the join is consumed before MiniRTC can build the session and
+  // a token-free rejection is reported to the signal server.
+  LOG_WARN(
+      "Bridge admission rejected: audit=bridge.admission.reject code={} "
+      "reason={} transmission=[{}] user=[{}] jti_prefix=[{}]",
+      filter.admission.error_code, filter.admission.reason,
+      filter.admission.transmission_id, filter.admission.user_id,
+      filter.admission.jti_prefix);
+  if (filter.handle_result < 0) {
+    LOG_ERROR(
+        "Bridge admission rejection reply cannot be delivered; failing closed");
+    return -1;
+  }
+  return filter.handle_result;
 }
 
 int PeerEventHandler::OnSignalExchange(MiniRtcSignalExchangeStage stage, const char* message,
@@ -93,8 +154,16 @@ int PeerEventHandler::OnSignalExchange(MiniRtcSignalExchangeStage stage, const c
   if (!handler || !message) return -1;
   auto callback = handler->EnterCallback();
   if (!callback) return -1;
-  if (stage == MiniRtcSignalExchangeStage::IncomingMessage &&
-      !handler->device_login_.Pending()) return 0;
+  if (stage == MiniRtcSignalExchangeStage::IncomingMessage) {
+    // The container-side C4 admission hook runs before MiniRTC's internal
+    // handling of the join: a rejected bridge join is consumed here (no peer,
+    // no media) instead of being negotiated and torn down later. It runs even
+    // while the device-login exchange is pending so no join path can bypass it.
+    const int admission =
+        handler->FilterIncomingJoinForAdmission(message, size, response, capacity);
+    if (admission != 0) return admission;
+    if (!handler->device_login_.Pending()) return 0;
+  }
   try {
     return handler->device_login_.Exchange(stage,
         nlohmann::json::parse(message, message + size),

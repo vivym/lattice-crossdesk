@@ -81,6 +81,12 @@ private:
   static void DispatchConnectionStatus(MiniRtcConnectionStatus status, const char* id,
                                        size_t size, void* context);
   static void SendClientInfo(MiniRtcPeerPtr* peer, const std::string& client_id);
+  // C4 bridge admission (contracts/bridge-ticket.md §6.3). Returns 0 to hand the
+  // signal to MiniRTC, a positive reply length to consume the join and send a
+  // rejection to the signal server, or -1 to fail closed when the rejection
+  // cannot be delivered.
+  int FilterIncomingJoinForAdmission(const char* message, size_t size, char* response,
+                                     size_t capacity);
   bool QueueEarlyData(const char* data, size_t size, const char* label,
                       size_t label_size);
   std::weak_ptr<lan::Session> direct_;
