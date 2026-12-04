@@ -36,6 +36,7 @@
 #include "rd_log.h"
 #include "render.h"
 #include "viewer/config_source.h"
+#include "viewer/control_config.h"
 #if CROSSDESK_HAS_UPDATER
 #include "updater/update_platform.h"
 #endif
@@ -44,7 +45,6 @@
 #include "SimpleIni.h"
 #include "platform/linux/headless/headless_console.h"
 #include "platform/linux/headless/headless_session.h"
-#include "viewer/control_config.h"
 #include "platform/linux/privacy/privacy_guard.h"
 #include "platform/linux/runtime_daemon.h"
 #endif
