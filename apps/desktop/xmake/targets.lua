@@ -242,6 +242,16 @@ function setup_targets()
                 "apps/desktop/src/viewer/viewer_stats.cpp",
                 "apps/desktop/src/gui/runtime/viewer_stats_provider.cpp")
 
+        -- G2 bridge C1 viewer session-key mapping: hop B transport callbacks
+        -- report the bridge host's wire peer id while the session is keyed by
+        -- the C1 rendezvous. Pure header (no MiniRTC/Slint/nlohmann): first-callback
+        -- binding, reverse wire id, missing/foreign ids, legacy direct regression.
+        target("bridge_session_key_test")
+            set_kind("binary")
+            set_default(false)
+            add_includedirs("apps/desktop/src")
+            add_files("apps/desktop/tests/bridge_session_key_test.cpp")
+
         -- M2 leftover 4: recovery from a stale cached device identity after the
         -- signaling server's device database was rebuilt. Pure logic (no
         -- Slint/MiniRTC): switch + retry-once policy, backup naming and the

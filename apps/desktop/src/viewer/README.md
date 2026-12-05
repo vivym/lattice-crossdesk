@@ -13,6 +13,7 @@
 | `connect_ready.h/.cpp` | connect 前等待 signaling ready 的超时/轮询/短退避重试纯逻辑（无 Slint 依赖，可单测） |
 | `pop_key.h/.cpp` | 会话 Ed25519 密钥（OpenSSL EVP，仅内存）、v1/v2 canonical 原文、票据声明解析、按 aud 选择 canonical 与签名 |
 | `bridge_row.h` | hop B `bridge` 信令行的只读/容错解析（诊断用，不参与授权） |
+| `bridge_session_key.h` | bridge C1 hop B 会话 key 映射：C1 rendezvous ↔ 线上 peer id（纯头文件，可单测） |
 | `bridge_admission.h/.cpp` | 容器侧 C4 admission 校验钩子（离线 RS256、JWK/JWKS/PEM 本地公钥、一次性 jti、§6.3 绑定） |
 | `ui_thread.h` | `slint::blocking_invoke_from_event_loop` 封装 |
 | `control_config.h/.cpp` | `--viewer` / `--no-ui` 等全局运行标志 |
@@ -389,6 +390,34 @@ per-attempt 超时默认 20s，预算设得比它大没有意义。
 - **join 呈递不变**：字段仍是 `ticket`/`cnf_sig`/`cnf_ts`（`MiniRtcSetJoinExtraFields`
   合并到 `join_transmission` 顶层）；`transmission_id` = 票据 `machine` =
   rendezvous id。媒体栈（MiniRTC 参数、TURN、编码）零改动。
+- **会话 key 映射（G2：viewer connected/stats 闭环）**：+11 现场 e2e 的阻塞 A
+  是**应用层 key 不匹配**：viewer 的 `remote_sessions_` 以 C1 票据 rendezvous
+  （`brg-…`，= `connect` 的 `service`）为会话 key，而 MiniRTC 传输回调
+  （`OnConnectionStatus`/`OnNetStatusReport`/媒体/数据回调）携带的是**上游 hop B
+  bridge host 的线上 peer id**（worker 登录信令后由服务端分配的 CrossDesk 设备
+  id，`C-…`）。票据里没有这个 id（只有 `bridge_host` `bh-…`/`worker_id` `w-…`
+  等公开 ID），所以 `DispatchConnectionStatus` 查不到会话：媒体已经通了，但
+  `state=connected` 与 `stats` 全 null。现在：
+  - `connect` 时控制面 C1 claims 被标进本会话的 join 材料
+    （`PopJoinAuth.bridge_c1/bridge_sid/target_machine`，只含公开 ID，不参与
+    信任决策；`ConnectWithPopTicket` 还会再核对一次 `machine == service`）；
+  - 会话创建时给该会话**独有的** `PeerEventHandler` 装上
+    `bridge_session_key.h` 的映射（每个会话一个 MiniRTC peer，viewer 作为 guest
+    只有一个上游，因此不存在歧义）；第一个传输回调把线上 peer id 绑定到
+    rendezvous，之后 `ConnectionKey()` 一律返回 rendezvous，`WireId()` 反向返回
+    线上 peer id（显式寻址发送用）；
+  - 空标识、join 失败行/leave 直接带的 `transmission_id`（= rendezvous）不参与
+    绑定；绑定之后出现的**其它**远端 id 不并入本会话（原样返回、查不到会话即
+    忽略，避免多 peer 串会话）；换票重试对同一 rendezvous 幂等，新 rendezvous
+    重置绑定；
+  - 效果：连接状态机、`connected` state 事件、流窗口/会话 rail（host info 数据
+    回调现在命中会话，`remote_host_name_` 等字段可填）、`stats` 的
+    `connected`/`video_rtp_packets`/`render_fps`/码率/RTT 都与会话对齐；
+  - **旧直连不变**：直连票/旧口令 join 从不 Attach，映射保持直通
+    （`ConnectionKey` 只多读一个原子标志），行为与 +11 逐字节一致；
+  - 日志（只含公开 ID，无票据/cnf 证据）：
+    `viewer: bridge C1 session rendezvous=[brg-…] bridge_sid=[bs-…] target_machine=[…]; transport peer id is mapped on first callback`、
+    `viewer: bridge C1 session rendezvous=[brg-…] mapped to transport peer [C-…] (bridge_sid=[bs-…]); connected/stats follow the session key`。
 - **hop B bridge 行（只读消费）**：信令消息里若带 `bridge`（§3.4 转发给 bridge
   host 的 join 上下文标记 / §5.2 冻结行形状），`viewer/bridge_row.h` 按
   `{v:1, bridge_sid, bridge_host, worker_id, target_machine}` 容错解析并在
@@ -408,10 +437,19 @@ per-attempt 超时默认 20s，预算设得比它大没有意义。
   `g++ -std=c++17 apps/desktop/tests/viewer_pop_key_test.cpp
   apps/desktop/src/viewer/pop_key.cpp -Iapps/desktop/src -I<json-include>
   -lcrypto -lpthread`。
+  `apps/desktop/tests/bridge_session_key_test.cpp`（57 checks）覆盖会话 key 映射：
+  直连/旧票直通回归、首次回调绑定正/反向映射、空标识与 join 失败行
+  （`transmission_id`）不绑定、绑定后的外来 peer id 不并入、换票重试幂等、
+  新 rendezvous 重置、`Clear` 复位、`DispatchConnectionStatus`/`OnNetStatusReport`
+  查表语义（映射前 miss / 映射后 hit）。
+  `xmake b bridge_session_key_test && xmake r bridge_session_key_test`，或独立编译
+  `g++ -std=c++17 apps/desktop/tests/bridge_session_key_test.cpp
+  -Iapps/desktop/src`（纯头文件，无 nlohmann/OpenSSL/MiniRTC 依赖）。
 - **未覆盖**：真实 server/bridge host 的端到端联调（hop B host 属 P0-1 worker
-  信令客户端）、`target_machine`/`transport` 的 UI 展示（当前只进日志；壳可取
-  control 响应自行展示）、按 `perms` 关闭输入转发（属媒体/策略层，本次不改媒体
-  栈）、多会话切换。
+  信令客户端；G2 的 connected/stats key 映射只有本地单测 + 独立编译，
+  **真实 TURN 链路与 UI 截图仍待现场 e2e 验证**）、`target_machine`/`transport`
+  的 UI 展示（当前只进日志；壳可取 control 响应自行展示）、按 `perms` 关闭输入
+  转发（属媒体/策略层，本次不改媒体栈）、多会话切换。
 
 ## 托管主机配置与设备 ID（M1）
 
@@ -535,8 +573,9 @@ JWT（`aud=lattice-bridge-admission`、`kid=admission-1`、RS256、TTL 60 s、�
 - 独立 `crossdesk-viewer` 构建目标（V1–V4 瘦身，目前仍是同一二进制的运行模式）；
 - socket 对端校验（`SO_PEERCRED`），同用户进程可复用票据；
 - `max_kbps → quality` 的精确映射与多会话切换；
-- 票据到期前的自动续票（壳按 300s TTL 重新取票）；bridge C1 的
-  `target_machine`/`transport` 仅进日志，未接 UI/stats（壳可先直接用 control
+- 票据到期前的自动续票（壳按 300s TTL 重新取票）；bridge C1 的会话 key 映射
+  已接入 connected/stats/会话查找（`viewer/bridge_session_key.h`），但
+  `target_machine`/`transport` 的专门 UI 展示仍仅进日志（壳可先直接用 control
   响应展示）；按 C1 `perms` 关闭输入转发未做（属媒体/策略层）；
 - 真实 viewer ↔ 真实 crossdesk-server/bridge host 的 hop B 端到端联调
   （依赖 P0-1 worker 信令客户端与真实 TURN）；

@@ -54,6 +54,16 @@ struct PopJoinAuth {
   std::string ticket;   // 控制服务签发的 JWT
   std::string cnf_sig;  // 64 字节 Ed25519 签名的 base64url（无填充）
   int64_t cnf_ts = 0;   // 客户端 Unix 秒
+
+  // bridge C1 hop B（bridge-ticket.md §3）：viewer 会话以票据 rendezvous
+  // （ticket machine = join 的 transmission_id）为 key，而 MiniRTC 传输回调
+  // 上报的是上游 bridge host 的线上 peer id（票据里没有）。bridge_c1=true 时
+  // 会话创建阶段给 PeerEventHandler 装上映射（viewer/bridge_session_key.h），
+  // 后续状态/stats/媒体回调按 rendezvous 命中；直连票保持 false（旧行为）。
+  bool bridge_c1 = false;
+  std::string bridge_sid;      // 控制面公开桥会话 ID（仅诊断/日志）
+  std::string target_machine;  // 容器 CrossDesk device id（仅诊断/日志）
+
   bool empty() const { return ticket.empty() || cnf_sig.empty(); }
 };
 

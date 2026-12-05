@@ -57,12 +57,61 @@ constexpr HostPlatform kClientPlatform = HostPlatform::Unknown;
 
 std::string PeerEventHandler::ConnectionKey(const char* id, size_t size) const {
   if (auto session = direct_.lock()) return session->key;
-  return direct_bound_ ? std::string{} : std::string(id, size);
+  if (direct_bound_) return std::string{};
+  const std::string transport_id = id != nullptr ? std::string(id, size) : std::string{};
+  if (!bridge_key_enabled_.load(std::memory_order_acquire)) return transport_id;
+  std::lock_guard lock(bridge_key_mutex_);
+  // bridge C1：会话以票据 rendezvous 为 key。第一个传输回调把 bridge host 的
+  // 线上 peer id 绑定到会话；之后所有回调都按 rendezvous 查 remote_sessions_
+  // （连接状态机、stats、媒体/数据回调和流窗口共用同一个 key）。
+  const bool unbound = !bridge_key_.has_wire_peer();
+  const std::string session_key = bridge_key_.Resolve(transport_id);
+  if (unbound && bridge_key_.has_wire_peer()) {
+    // 只含公开 ID：不打印票据/cnf 证据/会话密钥。
+    LOG_INFO(
+        "viewer: bridge C1 session rendezvous=[{}] mapped to transport peer "
+        "[{}] (bridge_sid=[{}]); connected/stats follow the session key",
+        bridge_key_.session_key(), bridge_key_.wire_peer_id(),
+        bridge_key_.bridge_sid());
+  }
+  return session_key;
 }
 
 std::string PeerEventHandler::WireId(const std::string& key) const {
   if (auto session = direct_.lock()) return session->remote_id;
-  return key;
+  if (!bridge_key_enabled_.load(std::memory_order_acquire)) return key;
+  std::lock_guard lock(bridge_key_mutex_);
+  return bridge_key_.WireId(key);
+}
+
+void PeerEventHandler::AttachBridgeSession(const std::string& session_key,
+                                           const std::string& bridge_sid) {
+  if (session_key.empty()) return;
+  std::lock_guard lock(bridge_key_mutex_);
+  bridge_key_.AttachBridge(session_key, bridge_sid);
+  bridge_key_enabled_.store(bridge_key_.bridge(), std::memory_order_release);
+}
+
+bool PeerEventHandler::IsBridgeSession() const {
+  return bridge_key_enabled_.load(std::memory_order_acquire);
+}
+
+std::string PeerEventHandler::BridgeSessionKey() const {
+  if (!bridge_key_enabled_.load(std::memory_order_acquire)) return {};
+  std::lock_guard lock(bridge_key_mutex_);
+  return bridge_key_.session_key();
+}
+
+std::string PeerEventHandler::BridgeSid() const {
+  if (!bridge_key_enabled_.load(std::memory_order_acquire)) return {};
+  std::lock_guard lock(bridge_key_mutex_);
+  return bridge_key_.bridge_sid();
+}
+
+std::string PeerEventHandler::TransportPeerId() const {
+  if (!bridge_key_enabled_.load(std::memory_order_acquire)) return {};
+  std::lock_guard lock(bridge_key_mutex_);
+  return bridge_key_.wire_peer_id();
 }
 
 bool PeerEventHandler::DataAllowed() const {

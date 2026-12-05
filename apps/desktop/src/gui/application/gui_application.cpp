@@ -2943,9 +2943,12 @@ void GuiApplication::StartViewerControl() {
       std::string ui_error;
       const bool joined = viewer::OnUiThread(
           [this, &req, cnf_ts, attempt_sig = std::move(attempt_sig),
-           &ui_error]() -> bool {
+           attempt_claims = std::move(attempt_claims), &ui_error]() -> bool {
+            // bridge C1 票据把会话 key（rendezvous）与线上 peer id 的映射交给
+            // 会话创建阶段；直连票 claims 不变，ConnectWithPopTicket 忽略它。
             const int rc = ConnectWithPopTicket(req.service, req.ticket,
-                                                attempt_sig, cnf_ts, &ui_error);
+                                                attempt_sig, cnf_ts,
+                                                &attempt_claims, &ui_error);
             if (rc != 0) {
               if (ui_error.empty())
                 ui_error = "connect failed: " + std::to_string(rc);

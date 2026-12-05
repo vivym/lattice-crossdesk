@@ -43,6 +43,13 @@
 
 namespace crossdesk {
 
+namespace viewer {
+// viewer/pop_key.h：控制 socket connect 时解析出的票据 claims。这里只用
+// const 指针在 UI 线程上取 bridge 绑定字段，避免把 OpenSSL/nlohmann 依赖带进
+// 这个公共头。
+struct PopTicketClaims;
+}  // namespace viewer
+
 // Shared GUI runtime. It owns subsystem controllers and cross-cutting session
 // state, but no window lifecycle, UI view, or transport callback methods.
 class GuiRuntime : protected gui_detail::GuiState {
@@ -106,9 +113,13 @@ class GuiRuntime : protected gui_detail::GuiState {
   }
   // Viewer 控制面：用控制服务票据发起 PoP join。ticket/cnf_sig/cnf_ts 走
   // join 的独立字段，password 不参与远端 join（由 hook 层签好名后传入）。
+  // claims 是 hook 层对同一张票的解析结果：bridge C1 票据此给会话装线上
+  // peer id <-> rendezvous 的 key 映射（viewer/bridge_session_key.h），
+  // 直连票/旧调用传 nullptr，行为与旧版一致。
   int ConnectWithPopTicket(const std::string& remote_id,
                            const std::string& ticket,
                            const std::string& cnf_sig, int64_t cnf_ts,
+                           const viewer::PopTicketClaims* claims,
                            std::string* error);
   int ConnectTo(const std::string& remote_id, const char* password,
                 bool remember_password, bool bypass_presence_check = false,

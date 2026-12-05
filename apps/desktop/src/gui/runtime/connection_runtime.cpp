@@ -19,6 +19,7 @@
 #include "runtime/gui_runtime.h"
 #include "runtime/stream_policy.h"
 #include "viewer/device_id_file.h"
+#include "viewer/pop_key.h"
 #ifdef _WIN32
 #include "service_host.h"
 #endif
@@ -779,6 +780,7 @@ std::shared_ptr<GuiRuntime::RemoteSession> GuiRuntime::FindRemoteSession(
 int GuiRuntime::ConnectWithPopTicket(const std::string& remote_id,
                                      const std::string& ticket,
                                      const std::string& cnf_sig, int64_t cnf_ts,
+                                     const viewer::PopTicketClaims* claims,
                                      std::string* error) {
   if (remote_id.empty() || ticket.empty() || cnf_sig.empty() || cnf_ts <= 0) {
     if (error) *error = "invalid PoP join material";
@@ -797,7 +799,22 @@ int GuiRuntime::ConnectWithPopTicket(const std::string& remote_id,
     if (error) *error = "previous session is still closing; retry";
     return -1;
   }
-  const PopJoinAuth pop{ticket, cnf_sig, cnf_ts};
+  PopJoinAuth pop;
+  pop.ticket = ticket;
+  pop.cnf_sig = cnf_sig;
+  pop.cnf_ts = cnf_ts;
+  if (claims != nullptr && claims->IsBridge()) {
+    // bridge-ticket.md §3：C1 票据的 machine 是 rendezvous（join 目标，这里
+    // 就是 remote_id）；bridge_sid/target_machine 是公开绑定字段，只用于会话
+    // 创建时的诊断和线上 peer id 映射，不参与信任决策。
+    if (claims->machine != remote_id) {
+      if (error) *error = "ticket machine does not match requested device";
+      return -1;
+    }
+    pop.bridge_c1 = true;
+    pop.bridge_sid = claims->bridge_sid;
+    pop.target_machine = claims->target_machine;
+  }
   return ConnectTo(remote_id, /*password=*/nullptr,
                    /*remember_password=*/false,
                    /*bypass_presence_check=*/true,
@@ -920,6 +937,21 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
         props->params_.on_receive_video_frame = PeerEventHandler::OnReceiveVideoBuffer;
         props->peer_events_ = std::make_shared<PeerEventHandler>(*this);
         props->params_.user_data = props->peer_events_.get();
+        if (props->pop_auth_.bridge_c1) {
+          // bridge C1 hop B：MiniRTC 的传输回调上报的是上游 bridge host 的
+          // 线上 peer id，而远端会话以票据 rendezvous 为 key；让本会话的
+          // PeerEventHandler 做双向映射，否则 connected/stats/媒体回调都
+          // 命中不到 remote_sessions_（+11 现场 e2e 阻塞 A）。
+          props->peer_events_->AttachBridgeSession(remote_id,
+                                                   props->pop_auth_.bridge_sid);
+          // 只含公开 ID：不打印票据正文/cnf 证据/会话密钥。
+          LOG_INFO(
+              "viewer: bridge C1 session rendezvous=[{}] bridge_sid=[{}] "
+              "target_machine=[{}]; transport peer id is mapped on first "
+              "callback",
+              remote_id, props->pop_auth_.bridge_sid,
+              props->pop_auth_.target_machine);
+        }
         props->peer_ = MiniRtcCreatePeerWithVideoCodec(
             &props->params_, dll_log_path_.c_str(), preferred_video_codec_);
 
