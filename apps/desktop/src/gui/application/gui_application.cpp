@@ -3116,6 +3116,11 @@ void GuiApplication::Tick() {
         session->connection_status_.load() ==
             MiniRtcConnectionStatus::MiniRtcConnectionConnected) {
       viewer_reported_connected_ = true;
+      // Viewer-only has no main UI to call ShowStreamWindow(). Without the
+      // stream window, input handlers/clipboard/file transfer are never bound.
+      if (viewer_only_ && !session->stream_window_open_) {
+        ShowStreamWindow(session);
+      }
       viewer_server_->EmitState("connected", active_remote_id_);
     }
   }
@@ -4466,7 +4471,11 @@ void GuiApplication::SetStreamKeyboardFocus(StreamView& view, bool focused) {
       !props->closing_ && !local_ui &&
       props->connection_status_ == MiniRtcConnectionStatus::MiniRtcConnectionConnected;
 #if defined(__APPLE__)
-  focused = focused && IsStreamWindowActive(view.window->window().appkit_view());
+  // Viewer-only is embedded by the shell/Tauri and may not own the OS key
+  // window. Its input still belongs to this stream (ticket-bound), so do not
+  // require macOS NSWindow active state; visibility/connection are enough.
+  if (!viewer_only_)
+    focused = focused && IsStreamWindowActive(view.window->window().appkit_view());
 #elif defined(_WIN32)
   focused = focused && GetForegroundWindow() == view.window->window().win32_hwnd();
 #elif defined(__OHOS__)
@@ -4498,6 +4507,10 @@ void GuiApplication::SetStreamKeyboardFocus(StreamView& view, bool focused) {
 
 bool GuiApplication::AcceptStreamInput(StreamView& view) {
   SetStreamKeyboardFocus(view, true);
+  if (viewer_only_) {
+    return !ui_->releasing_input && view.session->control_mouse_ &&
+           controlled_remote_id_ == view.session->remote_id_;
+  }
   return !ui_->releasing_input && focus_on_stream_window_ && view.session->control_mouse_ &&
          controlled_remote_id_ == view.session->remote_id_;
 }
@@ -6114,6 +6127,11 @@ void GuiApplication::SyncPointerShift(bool shift) {
 }
 
 void GuiApplication::SendPointerInput(int button, int kind, float x, float y, bool shift) {
+  static std::atomic<int> pointer_logs{0};
+  if (pointer_logs.fetch_add(1, std::memory_order_relaxed) < 5) {
+    LOG_INFO("viewer input probe: pointer button={} kind={} controlled={}",
+             button, kind, controlled_remote_id_);
+  }
   auto props = FindRemoteSession(controlled_remote_id_);
   if (!props || !props->peer_ || !props->control_mouse_) {
     return;
