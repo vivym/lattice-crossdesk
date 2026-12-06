@@ -371,6 +371,25 @@ bool ClipboardController::HasLocalRecipient() {
 void ClipboardController::OnFocusGained() {
   if (!events_enabled_.load(std::memory_order_acquire)) return;
   if (!HasLocalRecipient()) return;
+#ifndef __OHOS__
+  // File copies are normally made in Finder while the stream window is not
+  // focused. The idle poll deliberately ignores clipboard updates without a
+  // recipient, so the file list must be re-sampled here, exactly like text.
+  auto file_snapshot = Clipboard::GetFiles();
+  if (file_snapshot && !file_snapshot->empty()) {
+    const bool changed = *file_snapshot != last_files_;
+    sampled_change_ = Clipboard::ChangeCount();
+    last_files_ = std::move(*file_snapshot);
+    last_text_.clear();
+    local_files_ = true;
+    deferred_local_session_.reset();
+    deferred_file_session_.reset();
+    if (changed) ++clipboard_revision_;
+    LOG_INFO("clipboard focus sync files: {} entries", last_files_.size());
+    SendLocalFiles(changed);
+    return;
+  }
+#endif
   char* value = SDL_GetClipboardText();
   if (!value) return;
   std::string text(value);
