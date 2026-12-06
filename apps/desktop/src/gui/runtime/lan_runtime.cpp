@@ -233,8 +233,18 @@ int GuiRuntime::WithController(
 int GuiRuntime::SendControllerData(const std::string& id, const char* data,
                                    size_t size, const char* label) {
   return WithController(id, [&](MiniRtcPeerPtr* peer, const std::string& wire) {
-    return PeerSendReliableDataFrameToPeer(peer, data, size, label, wire.data(),
-                                       wire.size());
+    int ret = PeerSendReliableDataFrameToPeer(peer, data, size, label, wire.data(),
+                                              wire.size());
+    if (ret != 0) {
+      // Bridge/wire peer-id mappings can be stale while the controller is
+      // still connected. The peer owns one controller in these paths, so the
+      // broadcast form preserves host_info, file-browser replies and
+      // clipboard-file offers instead of silently dropping them.
+      LOG_WARN("controller data peer send failed: ret={} label={}; fallback broadcast",
+               ret, label ? label : "");
+      ret = MiniRtcSendReliableDataFrame(peer, data, size, label);
+    }
+    return ret;
   });
 }
 std::vector<std::string> GuiRuntime::ConnectedControllers() {

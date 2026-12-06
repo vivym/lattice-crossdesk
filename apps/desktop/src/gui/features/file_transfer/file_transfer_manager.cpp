@@ -583,8 +583,14 @@ bool FileTransferManager::SendBrowser(const std::string& remote, const FileBrows
   const auto data = message.dump(-1, ' ', false, FileBrowser::Json::error_handler_t::replace);
   if (!peer || data.size() > 60000) return false;
   const auto wire_id = ReliableWireId(events.get(), remote);
-  return PeerSendReliableDataFrameToPeer(peer, data.data(), data.size(),
-      owner_.control_data_label_.c_str(), wire_id.data(), wire_id.size()) == 0;
+  int ret = PeerSendReliableDataFrameToPeer(peer, data.data(), data.size(),
+      owner_.control_data_label_.c_str(), wire_id.data(), wire_id.size());
+  if (ret != 0) {
+    LOG_WARN("file browser peer send failed: ret={}; fallback broadcast", ret);
+    ret = MiniRtcSendReliableDataFrame(peer, data.data(), data.size(),
+                                       owner_.control_data_label_.c_str());
+  }
+  return ret == 0;
 }
 
 bool FileTransferManager::HandleBrowser(const char* data, size_t size,
