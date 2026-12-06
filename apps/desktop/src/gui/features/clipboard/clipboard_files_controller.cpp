@@ -167,7 +167,7 @@ void ClipboardController::SendLocalFiles(bool changed) {
       if (!viewer->stream_window_open_ || !viewer->last_focused_stream_ || !viewer->control_mouse_) {
         LOG_INFO("clipboard files deferred (focus): remote={} open={} focused={} control={}",
                  remote, viewer->stream_window_open_.load(),
-                 viewer->last_focused_stream_.load(), viewer->control_mouse_.load());
+                 viewer->last_focused_stream_.load(), viewer->control_mouse_);
         if (deferred_file_session_.lock() == viewer) deferred_file_session_.reset();
         continue;
       }
