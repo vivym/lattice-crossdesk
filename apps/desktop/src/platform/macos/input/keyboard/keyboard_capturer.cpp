@@ -227,8 +227,8 @@ int PlatformKeyboardCapturer::Hook(OnKeyAction on_key_action, void* user_ptr) {
     return -1;
   }
 
-  CFRunLoopAddSource(CFRunLoopGetCurrent(), run_loop_source_,
-                     kCFRunLoopCommonModes);
+  run_loop_ = CFRunLoopGetCurrent();
+  CFRunLoopAddSource(run_loop_, run_loop_source_, kCFRunLoopCommonModes);
 
   const CGEventFlags current_flags =
       CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState);
@@ -252,10 +252,12 @@ int PlatformKeyboardCapturer::Unhook() {
   }
 
   if (run_loop_source_) {
-    CFRunLoopRemoveSource(CFRunLoopGetCurrent(), run_loop_source_,
-                          kCFRunLoopCommonModes);
+    if (run_loop_) {
+      CFRunLoopRemoveSource(run_loop_, run_loop_source_, kCFRunLoopCommonModes);
+    }
     CFRelease(run_loop_source_);
     run_loop_source_ = nullptr;
+    run_loop_ = nullptr;
   }
 
   if (event_tap_) {

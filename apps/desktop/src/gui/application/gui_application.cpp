@@ -4471,10 +4471,10 @@ void GuiApplication::SetStreamKeyboardFocus(StreamView& view, bool focused) {
       !props->closing_ && !local_ui &&
       props->connection_status_ == MiniRtcConnectionStatus::MiniRtcConnectionConnected;
 #if defined(__APPLE__)
-  // Viewer-only is embedded by the shell/Tauri and may not own the OS key
-  // window. Its input still belongs to this stream (ticket-bound), so do not
-  // require macOS NSWindow active state; visibility/connection are enough.
-  if (!viewer_only_)
+  // A viewer-only process embedded by a shell may not own the OS key window.
+  // Background input is opt-in only: defaulting it on leaves the macOS global
+  // keyboard tap consuming all local keystrokes after the viewer loses focus.
+  if (!viewer_only_ || !viewer::AllowBackgroundInput())
     focused = focused && IsStreamWindowActive(view.window->window().appkit_view());
 #elif defined(_WIN32)
   focused = focused && GetForegroundWindow() == view.window->window().win32_hwnd();
@@ -4507,7 +4507,7 @@ void GuiApplication::SetStreamKeyboardFocus(StreamView& view, bool focused) {
 
 bool GuiApplication::AcceptStreamInput(StreamView& view) {
   SetStreamKeyboardFocus(view, true);
-  if (viewer_only_) {
+  if (viewer_only_ && viewer::AllowBackgroundInput()) {
     return !ui_->releasing_input && view.session->control_mouse_ &&
            controlled_remote_id_ == view.session->remote_id_;
   }

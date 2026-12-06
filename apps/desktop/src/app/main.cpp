@@ -303,6 +303,10 @@ static int RunApplication(int argc, char* argv[], bool login_launch) {
   if (HasArgument(argc, argv, "--no-ui")) {
     crossdesk::viewer::SetHostNoUi(true);
   }
+  if (const char* background = std::getenv("CROSSDESK_VIEWER_BACKGROUND_INPUT")) {
+    crossdesk::viewer::SetAllowBackgroundInput(
+        std::string(background) == "1" || std::string(background) == "true");
+  }
   if (crossdesk::viewer::ViewerOnly() &&
       crossdesk::viewer::ControlSocketPath().empty()) {
     std::fprintf(stderr,

@@ -34,6 +34,10 @@ class PlatformKeyboardCapturer final : public KeyboardCapturer {
  private:
   CFMachPortRef event_tap_ = nullptr;
   CFRunLoopSourceRef run_loop_source_ = nullptr;
+  // The run loop that owns run_loop_source_. Start and stop may happen on
+  // different threads; removing from CFRunLoopGetCurrent() at stop time can
+  // leak the source and keep the global event tap alive.
+  CFRunLoopRef run_loop_ = nullptr;
   bool injected_caps_lock_down_ = false;
 
  public:

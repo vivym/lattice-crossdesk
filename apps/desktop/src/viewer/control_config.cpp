@@ -32,4 +32,17 @@ void SetHostNoUi(bool enabled) { HostNoUiFlag() = enabled; }
 
 bool HostNoUi() { return HostNoUiFlag(); }
 
+namespace {
+bool& AllowBackgroundInputFlag() {
+  static bool value = false;
+  return value;
+}
+}  // namespace
+
+void SetAllowBackgroundInput(bool enabled) {
+  AllowBackgroundInputFlag() = enabled;
+}
+
+bool AllowBackgroundInput() { return AllowBackgroundInputFlag(); }
+
 }  // namespace crossdesk::viewer
