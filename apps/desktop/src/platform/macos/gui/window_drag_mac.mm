@@ -60,6 +60,17 @@ static void AnimateStreamWindowFrame(NSWindow* window, NSRect start,
   BOOL _minimizedFromFullscreen;
 }
 
+// Winit installs its own NSWindowDelegate; replacing it with this transition
+// delegate must not disable AppKit's standard titlebar zoom. Forward the
+// zoom decision to the previous delegate (if it implements it) and otherwise
+// allow the standard frame.
+- (BOOL)windowShouldZoom:(NSWindow*)window toFrame:(NSRect)newFrame {
+  if ([self.backendDelegate respondsToSelector:@selector(windowShouldZoom:toFrame:)]) {
+    return [self.backendDelegate windowShouldZoom:window toFrame:newFrame];
+  }
+  return YES;
+}
+
 - (void)recordActivation:(NSNotification*)notification {
   static std::uint64_t sequence = 0;
   _activationOrder = ++sequence;
@@ -518,6 +529,13 @@ bool ConfigureStreamWindowLiveResize(void *opaque_slint_view,
       delegate.backendDelegate = window.delegate;
       window.delegate = delegate;
     }
+
+    // Winit/Slint may create the stream window without the resizable style
+    // bit; without it AppKit disables both edge resize and the standard
+    // double-click-titlebar zoom. The stream window is always resizable.
+    window.styleMask |= NSWindowStyleMaskResizable;
+    NSButton* zoom_button = [window standardWindowButton:NSWindowZoomButton];
+    if (zoom_button != nil) zoom_button.enabled = YES;
 
     // During an ordinary edge resize, scale one cached frame and redraw once
     // the new window size has settled.

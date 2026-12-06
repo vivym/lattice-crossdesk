@@ -6127,11 +6127,6 @@ void GuiApplication::SyncPointerShift(bool shift) {
 }
 
 void GuiApplication::SendPointerInput(int button, int kind, float x, float y, bool shift) {
-  static std::atomic<int> pointer_logs{0};
-  if (pointer_logs.fetch_add(1, std::memory_order_relaxed) < 5) {
-    LOG_INFO("viewer input probe: pointer button={} kind={} controlled={}",
-             button, kind, controlled_remote_id_);
-  }
   auto props = FindRemoteSession(controlled_remote_id_);
   if (!props || !props->peer_ || !props->control_mouse_) {
     return;

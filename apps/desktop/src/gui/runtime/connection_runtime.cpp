@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstring>
 #include <memory>
@@ -772,6 +773,26 @@ std::shared_ptr<GuiRuntime::RemoteSession> GuiRuntime::FindRemoteSession(
       for (const auto& [_, props] : remote_sessions_)
         if (!props->closing_ && props->lan_record_id_ == remote_id)
           return props;
+    // Bridge hops see MiniRTC's numeric data-channel peer id, while the
+    // controller session is keyed by the CrossDesk id carried in the join
+    // ticket. A bridge session has exactly one controller, so a numeric id
+    // that misses the map resolves to that sole connected session. Without
+    // this, keyboard/clipboard controller-side callbacks are dropped while
+    // mouse clicks (which do not need this lookup) still work.
+    if (!remote_id.empty() &&
+        std::all_of(remote_id.begin(), remote_id.end(),
+                    [](unsigned char c) { return std::isdigit(c) != 0; })) {
+      std::shared_ptr<RemoteSession> only;
+      for (const auto& [_, props] : remote_sessions_) {
+        if (!props || props->closing_) continue;
+        if (props->connection_status_.load() !=
+            MiniRtcConnectionStatus::MiniRtcConnectionConnected)
+          continue;
+        if (only) return nullptr;
+        only = props;
+      }
+      if (only) return only;
+    }
     return nullptr;
   }
   return it->second;

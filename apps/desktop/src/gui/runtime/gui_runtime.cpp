@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <cctype>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -26,6 +28,68 @@
 #endif
 
 namespace crossdesk {
+namespace {
+
+// Keyboard mapping is a client-side, per-remote-OS policy. CrossDesk carries
+// raw Windows virtual-key codes, so macOS Command arrives as VK_LWIN. For a
+// Linux/Windows host the familiar Command shortcuts must be Ctrl shortcuts;
+// for a macOS host Command must stay Command. `auto` picks that per session,
+// while ctrl/meta/off let the shell/Tauri persist an explicit preference.
+enum class CommandKeyMode { kAuto, kCtrl, kMeta, kOff };
+
+CommandKeyMode CommandKeyModeFromEnv() {
+  const char* value = std::getenv("CROSSDESK_COMMAND_KEY");
+  if (!value || !*value) return CommandKeyMode::kAuto;
+  std::string mode(value);
+  std::transform(mode.begin(), mode.end(), mode.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  if (mode == "ctrl" || mode == "control") return CommandKeyMode::kCtrl;
+  if (mode == "meta" || mode == "win" || mode == "command")
+    return CommandKeyMode::kMeta;
+  if (mode == "off" || mode == "none" || mode == "native")
+    return CommandKeyMode::kOff;
+  return CommandKeyMode::kAuto;
+}
+
+bool CommandMapsToCtrl(CommandKeyMode mode, HostPlatform remote) {
+  switch (mode) {
+    case CommandKeyMode::kCtrl:
+      return true;
+    case CommandKeyMode::kMeta:
+    case CommandKeyMode::kOff:
+      return false;
+    case CommandKeyMode::kAuto:
+      return remote == HostPlatform::Linux || remote == HostPlatform::Windows;
+  }
+  return false;
+}
+
+int MapCommandVirtualKey(int key_code, bool to_ctrl) {
+  if (!to_ctrl) return key_code;
+  if (key_code == 0x5B) return 0xA2;  // VK_LWIN -> VK_LCONTROL
+  if (key_code == 0x5C) return 0xA3;  // VK_RWIN -> VK_RCONTROL
+  return key_code;
+}
+
+void MapCommandKeysForRemote(RemoteAction& action, HostPlatform remote,
+                             CommandKeyMode mode) {
+  if (action.type != ControlType::keyboard &&
+      action.type != ControlType::keyboard_state)
+    return;
+  const bool to_ctrl = CommandMapsToCtrl(mode, remote);
+  if (action.type == ControlType::keyboard) {
+    action.k.key_value = MapCommandVirtualKey(
+        static_cast<int>(action.k.key_value), to_ctrl);
+    return;
+  }
+  for (size_t i = 0; i < action.ks.pressed_count; ++i) {
+    action.ks.pressed_keys[i].key_value = static_cast<size_t>(
+        MapCommandVirtualKey(static_cast<int>(action.ks.pressed_keys[i].key_value),
+                             to_ctrl));
+  }
+}
+
+}  // namespace
 
 GuiRuntime::GuiRuntime()
     : clipboard_(*this), devices_(*this), transfers_(*this), settings_(*this),
@@ -114,7 +178,8 @@ void GuiRuntime::SendRemoteInput(RemoteAction action, float wheel_delta) {
   const bool wheel = mouse && (action.m.flag == MouseFlag::wheel_vertical ||
                                action.m.flag == MouseFlag::wheel_horizontal);
   if (mouse && !wheel) action.pointer_sequence = ++pointer_sequence_;
-  auto message = wheel ? std::string{} : action.to_json();
+  const CommandKeyMode command_key_mode = CommandKeyModeFromEnv();
+  std::string message;
   for (const auto& [id, props] : remote_sessions_) {
     if ((!group && id != target_id) || !available(props)) continue;
     if (wheel) {
@@ -135,6 +200,15 @@ void GuiRuntime::SendRemoteInput(RemoteAction action, float wheel_delta) {
       }
 #endif
       message = scaled.to_json();
+    } else {
+      RemoteAction outgoing = action;
+      HostPlatform remote_platform = HostPlatform::Unknown;
+      {
+        std::lock_guard version_lock(props->remote_version_mutex_);
+        remote_platform = props->remote_platform_;
+      }
+      MapCommandKeysForRemote(outgoing, remote_platform, command_key_mode);
+      message = outgoing.to_json();
     }
     if (mouse) {
       std::lock_guard cursor_lock(props->remote_cursor_state_mutex_);
