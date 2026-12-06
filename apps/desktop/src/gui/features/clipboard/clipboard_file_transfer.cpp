@@ -4,6 +4,7 @@
 #include <random>
 
 #include "filesystem_utf8.h"
+#include "rd_log.h"
 
 namespace crossdesk {
 namespace {
