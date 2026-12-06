@@ -135,11 +135,21 @@ void FileTransferManager::ProcessQueue(std::shared_ptr<RemoteSession> props) {
           auto callback = events->EnterCallback();
           if (!callback || !events->DataAllowed()) return -1;
           const auto wire_id = events->WireId(file.remote_id);
-          const int ret = PeerSendReliableDataFrameToPeer(
+          int ret = PeerSendReliableDataFrameToPeer(
               peer, data, size, file.file_label.c_str(),
               wire_id.data(), wire_id.size());
           if (ret != 0) {
-            LOG_WARN("file chunk send failed: ret={} size={} label={}", ret, size,
+            // Bridge peers can be bound to a rendezvous key while MiniRTC's
+            // per-peer id is not yet/again the id the send helper expects.
+            // The viewer owns one remote peer, so the broadcast form is a safe
+            // fallback (the same path clipboard uses successfully).
+            LOG_WARN("file chunk peer send failed: ret={} size={} label={}; fallback broadcast",
+                     ret, size, file.file_label);
+            ret = MiniRtcSendReliableDataFrame(peer, data, size,
+                                                file.file_label.c_str());
+          }
+          if (ret != 0) {
+            LOG_WARN("file chunk broadcast failed: ret={} size={} label={}", ret, size,
                      file.file_label);
           }
           return ret;
@@ -400,9 +410,15 @@ std::shared_ptr<FileReceiver> FileTransferManager::ReceiverFor(
         if (!callback || !events->DataAllowed()) return -1;
         const auto bytes = EncodeFileTransferAck(ack);
         const auto wire_id = events->WireId(remote);
-        return PeerSendReliableDataFrameToPeer(
+        int ret = PeerSendReliableDataFrameToPeer(
             peer, bytes.data(), bytes.size(), kFileFeedbackStream,
             wire_id.data(), wire_id.size());
+        if (ret != 0) {
+          LOG_WARN("file ack peer send failed: ret={}; fallback broadcast", ret);
+          ret = MiniRtcSendReliableDataFrame(peer, bytes.data(), bytes.size(),
+                                              kFileFeedbackStream);
+        }
+        return ret;
       });
     }
     receiver = entry.session;
