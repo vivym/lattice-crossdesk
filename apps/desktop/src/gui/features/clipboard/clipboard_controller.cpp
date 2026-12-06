@@ -211,10 +211,11 @@ void ClipboardController::QueueRemoteText(const char* data, size_t size,
            owner_.config_center_ ? owner_.config_center_->ClipboardReceiveAllowed() : true);
   const auto session =
       remote_id.empty() ? nullptr : owner_.FindRemoteSession(remote_id);
-  if (!remote_id.empty() && (!session || !session->clipboard_allowed_.load())) {
-    LOG_INFO("clipboard receive dropped: session={} allowed={}",
-             session != nullptr, session ? session->clipboard_allowed_.load() : false);
-    return;
+  if (!remote_id.empty() && !session) return;
+  if (session && !session->clipboard_allowed_.load()) {
+    // Keep the newest remote value; ApplyPendingWrite defers it until the
+    // viewer is focused again instead of silently losing the clipboard.
+    LOG_INFO("clipboard receive deferred until focus: remote={}", remote_id);
   }
   const auto generation = session ? session->input_generation_.load() : 0;
   std::function<void(bool)> superseded;
@@ -297,9 +298,24 @@ void ClipboardController::ApplyPendingWrite() {
   if (!source_id.empty()) {
     auto props = owner_.FindRemoteSession(source_id);
     if (!props || props != source_session.lock() ||
-        !props->clipboard_allowed_.load() ||
         props->input_generation_.load() != generation) {
       if (complete) complete(false);
+      return;
+    }
+    if (!props->clipboard_allowed_.load()) {
+      // Focus moved away between receive and apply. Keep the pending value
+      // for the next focus instead of dropping a legitimate copy.
+      std::lock_guard lock(pending_mutex_);
+      if (!pending_remote_text_ && pending_text) {
+        pending_remote_text_ = std::move(*pending_text);
+        pending_remote_id_ = source_id;
+        pending_session_ = source_session;
+        pending_generation_ = generation;
+        pending_complete_ = std::move(complete);
+        pending_allowed_ = std::move(allowed);
+      } else if (complete) {
+        complete(false);
+      }
       return;
     }
   }
@@ -345,6 +361,22 @@ bool ClipboardController::HasLocalRecipient() {
   for (const auto& id : owner_.ConnectedControllers())
     if (owner_.IsAuthorizedController(id)) return true;
   return false;
+}
+
+void ClipboardController::OnFocusGained() {
+  if (!events_enabled_.load(std::memory_order_acquire)) return;
+  if (!HasLocalRecipient()) return;
+  char* value = SDL_GetClipboardText();
+  if (!value) return;
+  std::string text(value);
+  SDL_free(value);
+  if (text.empty() || text == last_text_) return;
+  if (text.size() > kMaxClipboardTextBytes) return;
+  LOG_INFO("clipboard focus sync: {} bytes", text.size());
+  last_text_ = std::move(text);
+  deferred_local_session_.reset();
+  ++clipboard_revision_;
+  SendToPeers(last_text_);
 }
 
 void ClipboardController::HandleLocalUpdate(LocalUpdate update) {

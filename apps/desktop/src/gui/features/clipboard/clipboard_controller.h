@@ -52,6 +52,10 @@ public:
   bool QueueRead(std::function<void(std::optional<std::string>)> complete);
   enum class LocalUpdate { Poll, Check, ExternalChange };
   void HandleLocalUpdate(LocalUpdate update = LocalUpdate::Check);
+  /// Push the current local clipboard after the viewer regains focus. This
+  /// covers the normal remote-desktop flow: copy in a local app while the
+  /// viewer is inactive, then return and paste remotely.
+  void OnFocusGained();
   void ReceiveWeb(const char* data, size_t size, const std::string& remote_id,
                    PeerEventHandler* source);
   void ForgetWeb(const std::string& remote_id);
