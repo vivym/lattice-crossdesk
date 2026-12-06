@@ -146,12 +146,13 @@ void TestBridgeForeignPeerIsNotMerged() {
   map.AttachBridge(kRendezvous, kBridgeSid);
   CheckEq(map.Resolve(kWirePeer), kRendezvous, "bridge: upstream bound");
 
-  // 同一 MiniRTC peer 上出现别的远端标识：不属于本会话的上游，原样返回，
-  // 调用方按普通远端 id 查不到会话就忽略（旧行为），避免串会话。
-  CheckEq(map.Resolve("C-000000001"), "C-000000001",
-          "bridge: foreign peer id is not merged into the session");
-  CheckEq(map.Resolve("lan-abc"), "lan-abc",
-          "bridge: foreign LAN key is not merged into the session");
+  // 同一 MiniRTC peer 会以多个身份回调（CrossDesk C-... 用户 id、数字 host
+  // id、leave 行）。bridge 会话以 rendezvous 为 key，绑定后所有非空身份都必须
+  // 归一到该 key，否则 connected/stats 会命中不到 remote_sessions_。
+  CheckEq(map.Resolve("C-000000001"), kRendezvous,
+          "bridge: extra peer identity resolves to the session");
+  CheckEq(map.Resolve("lan-abc"), kRendezvous,
+          "bridge: extra LAN identity resolves to the session");
   CheckEq(map.wire_peer_id(), kWirePeer,
           "bridge: foreign callbacks keep the upstream binding");
   CheckEq(map.WireId(kRendezvous), kWirePeer,

@@ -3108,13 +3108,15 @@ void GuiApplication::Tick() {
   }
 #endif
   if (viewer_server_ && !active_remote_id_.empty() && !viewer_reported_connected_) {
-    if (StreamView* view = FindStreamView(active_remote_id_)) {
-      if (view->session &&
-          view->session->connection_status_.load() ==
-              MiniRtcConnectionStatus::MiniRtcConnectionConnected) {
-        viewer_reported_connected_ = true;
-        viewer_server_->EmitState("connected", active_remote_id_);
-      }
+    // Viewer-only mode has no StreamView/window: the remote session owns the
+    // authoritative connection status. Using FindStreamView here made the
+    // control socket stay in "connecting" forever for bridge sessions.
+    if (const auto session = FindRemoteSession(active_remote_id_);
+        session && !session->closing_ &&
+        session->connection_status_.load() ==
+            MiniRtcConnectionStatus::MiniRtcConnectionConnected) {
+      viewer_reported_connected_ = true;
+      viewer_server_->EmitState("connected", active_remote_id_);
     }
   }
   // viewer 统计：控制面存在时每秒打一行 `viewer-stats: {...}` INFO 日志。

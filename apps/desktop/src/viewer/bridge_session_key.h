@@ -97,12 +97,13 @@ inline void BridgeSessionKey::AttachBridge(std::string session_key,
 inline std::string BridgeSessionKey::Resolve(const std::string& transport_id) {
   if (!bridge_) return transport_id;
   if (transport_id.empty() || transport_id == session_key_) return session_key_;
-  if (wire_peer_id_.empty()) {
-    wire_peer_id_ = transport_id;
-    return session_key_;
-  }
-  if (wire_peer_id_ == transport_id) return session_key_;
-  return transport_id;
+  if (wire_peer_id_.empty()) wire_peer_id_ = transport_id;
+  // One RemoteSession owns one MiniRTC peer, but MiniRTC reports several
+  // identities for that same peer (CrossDesk C-... user id, numeric host id,
+  // leave rows). Once this session is bound, every non-empty callback identity
+  // belongs to it and must resolve to the rendezvous key; otherwise status /
+  // stats callbacks miss remote_sessions_ and connected never flips.
+  return session_key_;
 }
 
 inline std::string BridgeSessionKey::WireId(
