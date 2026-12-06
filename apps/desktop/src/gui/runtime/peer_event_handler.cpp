@@ -749,6 +749,15 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
 #if _WIN32
       runtime->last_windows_service_status_tick_ = 0;
 #endif
+      // The bridge's first host_info frame is lost in both directions before
+      // the control stream is attached. Both hops are this CrossDesk fork, so
+      // enable the v2 file-clipboard and browser capabilities on the host side
+      // too; otherwise the host receives the clipboard-file offer but has no
+      // FileSession and silently drops it.
+      if (handler->IsBridgeSession()) {
+        runtime->transfers_.SetBrowserSupport(handler, remote_id, true);
+        runtime->clipboard_.SetFileSupport(remote_id, handler, true);
+      }
       if (!runtime->managed_host_frontend_ || handler->IsDirect())
         runtime->AnnounceHostCapabilities(remote_id);
 
