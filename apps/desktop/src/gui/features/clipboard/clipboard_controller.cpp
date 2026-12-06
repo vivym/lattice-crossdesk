@@ -299,10 +299,14 @@ void ClipboardController::ApplyPendingWrite() {
     auto props = owner_.FindRemoteSession(source_id);
     if (!props || props != source_session.lock() ||
         props->input_generation_.load() != generation) {
+      LOG_INFO("clipboard apply dropped: remote={} session={} generation={}/{}",
+               source_id, props != nullptr, generation,
+               props ? props->input_generation_.load() : 0);
       if (complete) complete(false);
       return;
     }
     if (!props->clipboard_allowed_.load()) {
+      LOG_INFO("clipboard apply deferred: remote={} allowed=false", source_id);
       // Focus moved away between receive and apply. Keep the pending value
       // for the next focus instead of dropping a legitimate copy.
       std::lock_guard lock(pending_mutex_);
@@ -326,6 +330,7 @@ void ClipboardController::ApplyPendingWrite() {
 
   // Always apply remote writes: the local OS clipboard may have changed since
   // the last poll, even when the received text still matches last_text_.
+  LOG_INFO("clipboard apply remote: {} bytes remote={}", pending_text->size(), source_id);
   const bool written = SetLocalTextWithoutSync(std::move(*pending_text));
   if (complete) complete(written);
 }

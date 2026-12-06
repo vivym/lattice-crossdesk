@@ -173,10 +173,9 @@ void PeerEventHandler::OnReceiveDataBuffer(
     return;
   } else if (source_id == runtime->clipboard_label_) {
     if (size > 0) {
-      if (viewer && !viewer->clipboard_allowed_.load()) {
-        return;
-      }
-
+      // The clipboard controller owns focus deferral. Do not drop the newest
+      // remote text here: a focus transition between the data event and the
+      // UI tick must not lose the remote clipboard.
       runtime->clipboard_.QueueRemoteText(
           data, size, viewer ? remote_id : std::string{}, {},
           viewer ? std::function<bool()>{} : [runtime, remote_id] {
