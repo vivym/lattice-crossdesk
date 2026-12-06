@@ -594,6 +594,25 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
         if (handler->IsBridgeSession()) {
           runtime->transfers_.SetBrowserSupport(handler, props->remote_id_, true);
           runtime->clipboard_.SetFileSupport(props->remote_id_, handler, true);
+          // The first host_info frame is lost on hop B, so the live-video
+          // settings capability would stay false and the settings panel would
+          // be permanently disabled. Both ends are this CrossDesk fork; ask
+          // for the current settings once the session is established.
+          {
+            std::lock_guard lock(props->video_settings_mutex_);
+            props->video_settings_supported_ = true;
+            ++props->video_settings_.request_id;
+            props->video_settings_pending_ = true;
+            props->video_settings_request_tick_ = SDL_GetTicks();
+            RemoteAction settings{};
+            settings.type = ControlType::video_settings;
+            settings.vs = props->video_settings_;
+            const auto message = settings.to_json();
+            MiniRtcSendReliableDataFrame(
+                handler->IsDirect() ? handler->DirectPeer() : props->peer_,
+                message.data(), message.size(),
+                props->control_data_label_.c_str());
+          }
         }
         props->connection_established_ = true;
         props->was_connected_ = true;
