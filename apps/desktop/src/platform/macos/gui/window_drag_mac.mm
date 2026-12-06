@@ -60,15 +60,25 @@ static void AnimateStreamWindowFrame(NSWindow* window, NSRect start,
   BOOL _minimizedFromFullscreen;
 }
 
-// Winit installs its own NSWindowDelegate; replacing it with this transition
-// delegate must not disable AppKit's standard titlebar zoom. Forward the
-// zoom decision to the previous delegate (if it implements it) and otherwise
-// allow the standard frame.
+// Winit installs its own NSWindowDelegate. Its windowShouldZoom implementation
+// is written for its own maximizable-window policy and can veto the standard
+// macOS titlebar double-click on a stream window (the window is resizable, but
+// Winit does not treat it as a zoomable document window). CrossDesk owns the
+// stream chrome, so answer the zoom decision here and supply the native
+// "fill the usable screen" frame: double-clicking the titlebar must zoom like a
+// normal macOS app, not enter fullscreen.
 - (BOOL)windowShouldZoom:(NSWindow*)window toFrame:(NSRect)newFrame {
-  if ([self.backendDelegate respondsToSelector:@selector(windowShouldZoom:toFrame:)]) {
-    return [self.backendDelegate windowShouldZoom:window toFrame:newFrame];
-  }
+  (void)window;
+  (void)newFrame;
   return YES;
+}
+
+- (NSRect)windowWillUseStandardFrame:(NSWindow*)window
+                        defaultFrame:(NSRect)newFrame {
+  NSScreen* screen = window.screen ?: NSScreen.mainScreen;
+  if (screen == nil) return newFrame;
+  // visibleFrame excludes the menu bar and Dock (not fullscreen).
+  return screen.visibleFrame;
 }
 
 - (void)recordActivation:(NSNotification*)notification {
