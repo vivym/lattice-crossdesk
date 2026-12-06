@@ -37,6 +37,7 @@ bool ClipboardController::FileSessionActive(const std::string& remote,
 void ClipboardController::SetFileSupport(const std::string& remote, PeerEventHandler* source,
                                          bool supported) {
 #ifndef __OHOS__
+  LOG_INFO("clipboard files support: remote={} supported={}", remote, supported);
   if (!events_enabled_.load() || owner_.unattended_host_) return;
   const auto viewer = owner_.FindRemoteSession(remote);
   const auto events = viewer ? viewer->peer_events_ : owner_.ControllerEvents(remote);
@@ -164,15 +165,21 @@ void ClipboardController::SendLocalFiles(bool changed) {
       const auto viewer = session->viewer.lock();
       if (!viewer) continue;
       if (!viewer->stream_window_open_ || !viewer->last_focused_stream_ || !viewer->control_mouse_) {
+        LOG_INFO("clipboard files deferred (focus): remote={} open={} focused={} control={}",
+                 remote, viewer->stream_window_open_, viewer->last_focused_stream_,
+                 viewer->control_mouse_);
         if (deferred_file_session_.lock() == viewer) deferred_file_session_.reset();
         continue;
       }
       if (!viewer->clipboard_allowed_.load()) {
+        LOG_INFO("clipboard files deferred (allowed): remote={}", remote);
         if (changed && viewer->stream_window_open_ && viewer->last_focused_stream_ && viewer->control_mouse_)
           deferred_file_session_ = viewer;
         continue;
       }
       if (!changed && deferred_file_session_.lock() != viewer) continue;
+      LOG_INFO("clipboard files copy: remote={} files={} changed={}", remote,
+               last_files_.size(), changed);
       session->transfer->Copy(last_files_);
       deferred_file_session_.reset();
     } else if (changed) session->transfer->Copy(last_files_);

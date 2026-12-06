@@ -88,6 +88,8 @@ void ClipboardFileTransfer::CancelReceive(uint32_t token) {
 }
 
 bool ClipboardFileTransfer::SendPacket(uint8_t type, uint32_t token, const char* data, size_t size) {
+  if (type == kOffer || type == kReady || type == kReject || type == kFailed)
+    LOG_INFO("clipboard files packet: type={} token={} size={}", type, token, size);
   std::string packet(kHeader, '\0');
   packet[0] = static_cast<char>(type);
   for (int i = 0; i < 4; ++i) packet[i + 1] = static_cast<char>(token >> (i * 8));
