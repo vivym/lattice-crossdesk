@@ -59,7 +59,11 @@ bool CommandMapsToCtrl(CommandKeyMode mode, HostPlatform remote) {
     case CommandKeyMode::kOff:
       return false;
     case CommandKeyMode::kAuto:
-      return remote == HostPlatform::Linux || remote == HostPlatform::Windows;
+      // Bridge sessions can receive input before the host-info message sets the
+      // remote platform. Defaulting Unknown to Ctrl keeps Cmd+C/V/X and
+      // Cmd+Shift+V working on the Linux/Windows targets; a known macOS target
+      // still preserves the native Command key.
+      return remote != HostPlatform::MacOS;
   }
   return false;
 }
@@ -77,6 +81,11 @@ void MapCommandKeysForRemote(RemoteAction& action, HostPlatform remote,
       action.type != ControlType::keyboard_state)
     return;
   const bool to_ctrl = CommandMapsToCtrl(mode, remote);
+  if (to_ctrl && action.type == ControlType::keyboard &&
+      (action.k.key_value == 0x5B || action.k.key_value == 0x5C)) {
+    LOG_INFO("command key mapped to ctrl: vk={} remote_platform={} mode={}",
+             action.k.key_value, static_cast<int>(remote), static_cast<int>(mode));
+  }
   if (action.type == ControlType::keyboard) {
     action.k.key_value = MapCommandVirtualKey(
         static_cast<int>(action.k.key_value), to_ctrl);
