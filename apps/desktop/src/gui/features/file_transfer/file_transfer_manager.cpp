@@ -62,6 +62,9 @@ FileTransferManager::FileTransferState& FileTransferManager::state_for(const std
 bool FileTransferManager::ProcessSelectedFile(const std::string& path,
     const std::shared_ptr<RemoteSession>& props, const std::string& file_label,
     const std::string& remote_id, uint32_t file_id) {
+  LOG_INFO("file send request: path={} remote={} policy={}",
+           path, remote_id,
+           owner_.config_center_ ? owner_.config_center_->FileSendAllowed() : true);
   if (owner_.config_center_ && !owner_.config_center_->FileSendAllowed()) {
     LOG_WARN("Blocked outgoing file transfer by policy");
     viewer::PolicyAuditRecord("file_transfer", owner_.config_center_->SendDirection());
@@ -132,9 +135,14 @@ void FileTransferManager::ProcessQueue(std::shared_ptr<RemoteSession> props) {
           auto callback = events->EnterCallback();
           if (!callback || !events->DataAllowed()) return -1;
           const auto wire_id = events->WireId(file.remote_id);
-          return PeerSendReliableDataFrameToPeer(
+          const int ret = PeerSendReliableDataFrameToPeer(
               peer, data, size, file.file_label.c_str(),
               wire_id.data(), wire_id.size());
+          if (ret != 0) {
+            LOG_WARN("file chunk send failed: ret={} size={} label={}", ret, size,
+                     file.file_label);
+          }
+          return ret;
         }, file_transfer::Session::Progress{});
     state.file_sent_bytes_ = 0; state.file_total_bytes_ = 0; state.file_send_rate_bps_ = 0;
     state.current_file_id_ = id;
@@ -186,6 +194,8 @@ void FileTransferManager::ProcessQueue(std::shared_ptr<RemoteSession> props) {
             file.file_label.c_str(), wire_id.data(), wire_id.size());
       }
     }
+    LOG_INFO("file send start: file_id={} started={} size={} remote={} label={}",
+             id, started, file.file_size, file.remote_id, file.file_label);
     if (started) {
       do {
         {
@@ -233,6 +243,8 @@ void FileTransferManager::ProcessQueue(std::shared_ptr<RemoteSession> props) {
         break;
       }
     }
+    LOG_INFO("file send result: file_id={} status={} acked={}/{}",
+             id, static_cast<int>(progress.status), progress.acknowledged, progress.total);
     if (progress.status != file_transfer::Status::Completed) {
       state.file_transfer_window_visible_ = false;
       state.file_sent_bytes_ = 0; state.file_total_bytes_ = 0;
