@@ -11,6 +11,15 @@
 
 namespace crossdesk {
 
+namespace {
+std::string ReliableWireId(PeerEventHandler* events, const std::string& remote) {
+  if (!events) return remote;
+  const std::string transport = events->TransportPeerId();
+  return transport.empty() ? events->WireId(remote) : transport;
+}
+}  // namespace
+
+
 FileTransferManager::FileTransferManager(GuiRuntime& owner)
     : owner_(owner), browser_(
         [this](const auto& remote, const auto& message) { return SendBrowser(remote, message); },
@@ -134,7 +143,7 @@ void FileTransferManager::ProcessQueue(std::shared_ptr<RemoteSession> props) {
               (!props && !owner_.IsAuthorizedController(file.remote_id))) return -1;
           auto callback = events->EnterCallback();
           if (!callback || !events->DataAllowed()) return -1;
-          const auto wire_id = events->WireId(file.remote_id);
+          const auto wire_id = ReliableWireId(events.get(), file.remote_id);
           int ret = PeerSendReliableDataFrameToPeer(
               peer, data, size, file.file_label.c_str(),
               wire_id.data(), wire_id.size());
@@ -411,7 +420,7 @@ std::shared_ptr<FileReceiver> FileTransferManager::ReceiverFor(
         auto callback = events->EnterCallback();
         if (!callback || !events->DataAllowed()) return -1;
         const auto bytes = EncodeFileTransferAck(ack);
-        const auto wire_id = events->WireId(remote);
+        const auto wire_id = ReliableWireId(events.get(), remote);
         int ret = PeerSendReliableDataFrameToPeer(
             peer, bytes.data(), bytes.size(), kFileFeedbackStream,
             wire_id.data(), wire_id.size());
@@ -573,7 +582,7 @@ bool FileTransferManager::SendBrowser(const std::string& remote, const FileBrows
   MiniRtcPeerPtr* peer = events->IsDirect() ? events->DirectPeer() : props ? props->peer_ : owner_.peer_;
   const auto data = message.dump(-1, ' ', false, FileBrowser::Json::error_handler_t::replace);
   if (!peer || data.size() > 60000) return false;
-  const auto wire_id = events->WireId(remote);
+  const auto wire_id = ReliableWireId(events.get(), remote);
   return PeerSendReliableDataFrameToPeer(peer, data.data(), data.size(),
       owner_.control_data_label_.c_str(), wire_id.data(), wire_id.size()) == 0;
 }
