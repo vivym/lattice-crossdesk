@@ -585,6 +585,16 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
           }
         }
 
+        // Bridge sessions currently do not reliably deliver the host's first
+        // host_info frame: it is sent before the viewer has registered the
+        // control_data stream on hop B. Both ends of Lattice's bridge are this
+        // CrossDesk fork, so enable the v2 file-clipboard and browser
+        // capabilities here instead of silently leaving file paste disabled.
+        // Direct/LAN sessions keep using the host_info handshake below.
+        if (handler->IsBridgeSession()) {
+          runtime->transfers_.SetBrowserSupport(handler, props->remote_id_, true);
+          runtime->clipboard_.SetFileSupport(props->remote_id_, handler, true);
+        }
         props->connection_established_ = true;
         props->was_connected_ = true;
         // viewer stats: 记录本次连接开始时刻（steady clock 毫秒），供 uptime。
