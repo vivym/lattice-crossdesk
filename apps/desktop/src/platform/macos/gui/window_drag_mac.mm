@@ -502,6 +502,71 @@ bool IsGalleryWindowMaximized() {
   }
 }
 
+
+// AppKit's standard titlebar double-click does not reliably reach a Winit /
+// Slint stream window: Winit owns the event loop and the window is not a
+// document-style zoomable window. Install a local event monitor for the
+// stream windows and implement the native zoom ourselves (visibleFrame, not
+// fullscreen). The monitor is intentionally app-local; it does not observe
+// events while CrossDesk is inactive.
+static char stream_zoom_restore_key;
+static id stream_zoom_monitor = nil;
+
+static bool StreamWindowIsZoomed(NSWindow* window) {
+  NSScreen* screen = window.screen ?: NSScreen.mainScreen;
+  if (screen == nil) return false;
+  const NSRect frame = window.frame;
+  const NSRect available = screen.visibleFrame;
+  return std::abs(frame.origin.x - available.origin.x) < 1 &&
+         std::abs(frame.origin.y - available.origin.y) < 1 &&
+         std::abs(frame.size.width - available.size.width) < 1 &&
+         std::abs(frame.size.height - available.size.height) < 1;
+}
+
+static void ToggleStreamWindowZoom(NSWindow* window) {
+  if (window == nil || (window.styleMask & NSWindowStyleMaskFullScreen) != 0) return;
+  NSScreen* screen = window.screen ?: NSScreen.mainScreen;
+  if (screen == nil) return;
+  const NSRect target = screen.visibleFrame;
+  if (StreamWindowIsZoomed(window)) {
+    NSValue* saved = objc_getAssociatedObject(window, &stream_zoom_restore_key);
+    if (saved != nil) {
+      [window setFrame:saved.rectValue display:YES animate:YES];
+      objc_setAssociatedObject(window, &stream_zoom_restore_key, nil,
+                               OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return;
+  }
+  objc_setAssociatedObject(window, &stream_zoom_restore_key,
+                           [NSValue valueWithRect:window.frame],
+                           OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  [window setFrame:target display:YES animate:YES];
+}
+
+static void InstallStreamWindowZoomMonitor() {
+  if (stream_zoom_monitor != nil) return;
+  stream_zoom_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown
+      handler:^NSEvent *(NSEvent *event) {
+        if (event.clickCount != 2 || event.window == nil) return event;
+        NSWindow* window = event.window;
+        NSView* content = window.contentView;
+        if (content == nil) return event;
+        const NSPoint point = [event locationInWindow];
+        // Native titlebar is above the content view. With a full-size content
+        // view (Winit can create one) the titlebar overlaps the top strip.
+        const bool window_fullsize =
+            (window.styleMask & NSWindowStyleMaskFullSizeContentView) != 0;
+        const CGFloat titlebar_top = NSHeight(window.frame);
+        const CGFloat titlebar_bottom =
+            window_fullsize ? titlebar_top - 40.0 : NSMaxY(content.frame);
+        if (point.y >= titlebar_bottom) {
+          ToggleStreamWindowZoom(window);
+          return nil;
+        }
+        return event;
+      }];
+}
+
 bool ConfigureStreamWindowLiveResize(void *opaque_slint_view,
                                      std::function<bool(bool)> transition_changed) {
   @autoreleasepool {
@@ -511,6 +576,7 @@ bool ConfigureStreamWindowLiveResize(void *opaque_slint_view,
     if (content_view == nil) {
       return false;
     }
+    InstallStreamWindowZoomMonitor();
 
     // Customize the fullscreen animations. Winit still handles native
     // fullscreen state, closing, input and resizing.
