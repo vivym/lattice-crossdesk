@@ -206,10 +206,16 @@ void ClipboardController::QueueRemoteText(const char* data, size_t size,
     return;
   }
 
+  LOG_INFO("clipboard receive: {} bytes remote={} recv_allowed={}",
+           size, remote_id,
+           owner_.config_center_ ? owner_.config_center_->ClipboardReceiveAllowed() : true);
   const auto session =
       remote_id.empty() ? nullptr : owner_.FindRemoteSession(remote_id);
-  if (!remote_id.empty() && (!session || !session->clipboard_allowed_.load()))
+  if (!remote_id.empty() && (!session || !session->clipboard_allowed_.load())) {
+    LOG_INFO("clipboard receive dropped: session={} allowed={}",
+             session != nullptr, session ? session->clipboard_allowed_.load() : false);
     return;
+  }
   const auto generation = session ? session->input_generation_.load() : 0;
   std::function<void(bool)> superseded;
   {
@@ -427,6 +433,9 @@ void ClipboardController::HandleLocalUpdate(LocalUpdate update) {
 
   // Record the value before sending. Duplicate SDL notifications and a
   // remote write of the same value must not create a clipboard feedback loop.
+  LOG_INFO("clipboard local update: {} bytes baseline={} change={} send_allowed={}",
+           text.size(), baseline, change,
+           owner_.config_center_ ? owner_.config_center_->ClipboardSendAllowed() : true);
   last_text_ = std::move(text);
   deferred_local_session_.reset();
   if (baseline) return;
@@ -473,6 +482,10 @@ void ClipboardController::SendDeferredLocalText() {
 }
 
 int ClipboardController::SendToPeers(const std::string &text) {
+  LOG_INFO("clipboard send: {} bytes policy={} sessions={}",
+           text.size(),
+           owner_.config_center_ ? owner_.config_center_->ClipboardSendAllowed() : true,
+           owner_.remote_sessions_.size());
   if (owner_.config_center_ && !owner_.config_center_->ClipboardSendAllowed()) {
     LOG_WARN("Blocked outgoing clipboard text by policy");
     viewer::PolicyAuditRecord("clipboard_text", owner_.config_center_->SendDirection());
@@ -493,6 +506,10 @@ int ClipboardController::SendToPeers(const std::string &text) {
       continue;
     }
 
+    LOG_INFO("clipboard send peer={} allowed={} focused={} control={} label={}",
+             remote_id, props->clipboard_allowed_.load(),
+             props->last_focused_stream_.load(), props->control_mouse_,
+             props->clipboard_label_);
     const int ret =
         MiniRtcSendReliableDataFrame(props->peer_, text.data(), text.size(),
                               props->clipboard_label_.c_str());

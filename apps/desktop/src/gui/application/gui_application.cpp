@@ -4501,6 +4501,8 @@ void GuiApplication::SetStreamKeyboardFocus(StreamView& view, bool focused) {
     for (const auto& [_, session] : remote_sessions_)
       session->last_focused_stream_ = session == props;
     props->clipboard_allowed_ = props->control_mouse_;
+    LOG_INFO("clipboard focus: remote={} allowed={} control_mouse={}",
+             id, props->clipboard_allowed_.load(), props->control_mouse_);
   }
   if (props->control_mouse_) clipboard_.HandleLocalUpdate();
 }
