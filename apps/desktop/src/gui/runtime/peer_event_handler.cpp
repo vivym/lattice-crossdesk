@@ -1,5 +1,6 @@
 #include "runtime/peer_event_handler.h"
 
+#include <SDL3/SDL_timer.h>
 #include <remote_action.h>
 #include <nlohmann/json.hpp>
 
