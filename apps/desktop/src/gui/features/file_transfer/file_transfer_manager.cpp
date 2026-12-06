@@ -405,6 +405,8 @@ std::shared_ptr<FileReceiver> FileTransferManager::ReceiverFor(
             UpdateReceiveProgress(progress, notifications, remote);
           });
       entry.session->SetOnSendAck([this, peer, events, remote, props](const FileTransferAck& ack) {
+        LOG_INFO("file ack send: file_id={} acked={} total={} flags={} remote={}",
+                 ack.file_id, ack.acked_offset, ack.total_size, ack.flags, remote);
         if (!props && !owner_.IsAuthorizedController(remote)) return -1;
         auto callback = events->EnterCallback();
         if (!callback || !events->DataAllowed()) return -1;

@@ -184,6 +184,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
     }
     return;
   } else if (source_id == runtime->file_feedback_label_) {
+    LOG_INFO("file feedback receive: size={} remote={}", size, remote_id);
     runtime->transfers_.HandleAck(data, size, handler, remote_id);
     return;
   }
