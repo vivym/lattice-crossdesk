@@ -194,8 +194,8 @@ void FileTransferManager::ProcessQueue(std::shared_ptr<RemoteSession> props) {
             file.file_label.c_str(), wire_id.data(), wire_id.size());
       }
     }
-    LOG_INFO("file send start: file_id={} started={} size={} remote={} label={}",
-             id, started, file.file_size, file.remote_id, file.file_label);
+    LOG_INFO("file send start: file_id={} started={} remote={} label={}",
+             id, started, file.remote_id, file.file_label);
     if (started) {
       do {
         {
