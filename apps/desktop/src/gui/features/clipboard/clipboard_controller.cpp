@@ -386,7 +386,10 @@ void ClipboardController::OnFocusGained() {
     deferred_file_session_.reset();
     if (changed) ++clipboard_revision_;
     LOG_INFO("clipboard focus sync files: {} entries", last_files_.size());
-    SendLocalFiles(changed);
+    // Focus is the only reliable moment for a Finder copy: the stream was not
+    // focused while the copy happened. Always publish the current offer instead
+    // of relying on the (already consumed) change flag.
+    SendLocalFiles(true);
     return;
   }
 #endif
